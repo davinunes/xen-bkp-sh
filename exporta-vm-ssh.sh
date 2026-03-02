@@ -1,0 +1,54 @@
+#!/bin/bash
+# Versão 7.1 - Autenticação Híbrida (API Xen Pass + SSH Key PVE)
+
+NOME_VM=$1
+VM_UUID=$2
+PVE_IP=$3
+PVE_USER=$4
+DEST_PATH=${5:-"/tmp/import"}
+
+if [ $# -lt 4 ]; then
+    echo "Uso: $0 <Nome> <UUID_VM> <IP_PVE> <User_PVE> [Caminho_Destino]"
+    exit 1
+fi
+
+# Pede a senha do Xen de forma segura (não aparece no terminal)
+read -sp "Digite a senha do ROOT do XenServer: " XEN_PASS
+echo -e "\n"
+
+DATA_ARQUIVO=$(date +%d-%m-%Y_%H-%M-%S)
+ARQUIVO_FINAL="${NOME_VM}_${DATA_ARQUIVO}.xva"
+
+echo "Calculando tamanho da VM..."
+TAMANHO_BYTES=$(xe vbd-list vm-uuid=$VM_UUID type=Disk params=vdi-uuid --minimal | \
+    tr ',' ' ' | xargs -n 1 -I {} xe vdi-param-get uuid={} param-name=virtual-size | \
+    awk '{s+=$1} END {print s}')
+
+echo "========================================================"
+echo " MIGRATION: XEN -> PVE (via SSH Key)"
+echo " VM: $NOME_VM"
+echo " Destino: $PVE_USER@$PVE_IP:$DEST_PATH/$ARQUIVO_FINAL"
+echo "========================================================"
+
+# Criar Snapshot
+SNAP_UUID=$(xe vm-snapshot uuid="$VM_UUID" new-name-label="SNAPSHOT_MIGRA_${NOME_VM}")
+xe template-param-set is-a-template=false ha-always-run=false uuid=$SNAP_UUID
+
+# Transferência
+XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
+
+curl -k -u "root:${XEN_PASS}" -sS "${XEN_EXPORT_URL}" | \
+pv -s $TAMANHO_BYTES -N "Enviando" | \
+ssh "${PVE_USER}@${PVE_IP}" "cat > ${DEST_PATH}/${ARQUIVO_FINAL}"
+
+STATUS_PIPE=$?
+
+# Limpeza
+xe vm-uninstall uuid=$SNAP_UUID force=true > /dev/null
+
+if [ $STATUS_PIPE -eq 0 ]; then
+    echo -e "\n✅ SUCESSO: O arquivo já está no Proxmox!"
+else
+    echo -e "\n❌ ERRO: Verifique a senha do Xen ou a conexão SSH."
+    exit 1
+fi
