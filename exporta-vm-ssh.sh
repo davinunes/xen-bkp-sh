@@ -34,14 +34,25 @@ echo "========================================================"
 SNAP_UUID=$(xe vm-snapshot uuid="$VM_UUID" new-name-label="SNAPSHOT_MIGRA_${NOME_VM}")
 xe template-param-set is-a-template=false ha-always-run=false uuid=$SNAP_UUID
 
-# Transferência
+# --- TRANSFERÊNCIA COM CHECK DE PV E SSH ROBUSTO ---
 XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
 
-# A MÁGICA: 
-# curl puxa -> pv mede -> ssh entrega pro tar no PVE -> tar converte em RAW
-curl -k -u "root:${XEN_PASS}" -sS "${XEN_EXPORT_URL}" | \
-pv -s $TAMANHO_BYTES -N "Convertendo para RAW no PVE" | \
-ssh "${PVE_USER}@${PVE_IP}" "cd ${DEST_PATH} && tar --to-command=./xva-conv.sh -xf -"
+echo "[2/3] Iniciando transferência..."
+
+# Adicionamos -o StrictHostKeyChecking=no para evitar o travamento do "yes/no"
+SSH_OPTS="-o StrictHostKeyChecking=no"
+
+if command -v pv &> /dev/null; then
+    # Se tem PV, usa com barra
+    curl -k -u "root:${XEN_PASS}" -sS "${XEN_EXPORT_URL}" | \
+    pv -s $TAMANHO_BYTES -N "Enviando" | \
+    ssh $SSH_OPTS "${PVE_USER}@${PVE_IP}" "cd ${DEST_PATH} && tar --to-command=./xva-conv.sh -xf -"
+else
+    # Se não tem PV, vai no modo silencioso
+    echo "Aviso: 'pv' não encontrado. Transferindo sem barra de progresso..."
+    curl -k -u "root:${XEN_PASS}" -sS "${XEN_EXPORT_URL}" | \
+    ssh $SSH_OPTS "${PVE_USER}@${PVE_IP}" "cd ${DEST_PATH} && tar --to-command=./xva-conv.sh -xf -"
+fi
 
 STATUS_PIPE=$?
 
