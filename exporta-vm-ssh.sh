@@ -37,9 +37,11 @@ xe template-param-set is-a-template=false ha-always-run=false uuid=$SNAP_UUID
 # Transferência
 XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
 
+# A MÁGICA: 
+# curl puxa -> pv mede -> ssh entrega pro tar no PVE -> tar converte em RAW
 curl -k -u "root:${XEN_PASS}" -sS "${XEN_EXPORT_URL}" | \
-pv -s $TAMANHO_BYTES -N "Enviando" | \
-ssh "${PVE_USER}@${PVE_IP}" "cat > ${DEST_PATH}/${ARQUIVO_FINAL}"
+pv -s $TAMANHO_BYTES -N "Convertendo para RAW no PVE" | \
+ssh "${PVE_USER}@${PVE_IP}" "cd ${DEST_PATH} && tar --to-command=./xva-conv.sh -xf -"
 
 STATUS_PIPE=$?
 
