@@ -1,15 +1,36 @@
 #!/bin/bash
 #
-# Função: Backup via Stream API HTTP (Versão Log Limpo - Sem Barra de Progresso)
-# Autor: Davi Nunes (Adaptado por Gemini)
-# Versão: 5.1 (Clean Log Edition)
+# Função: Backup via Stream API HTTP (versão confiável, sem barra de progresso)
+# Autor: Davi Nunes (adaptado)
+# Versão: 6.0 (Fase 1 - confiabilidade)
 #
-# Uso: ./exporta-vm-clean.sh <NOME_BKP> <UUID_VM> <IP_FTP> <USER_FTP> <SENHA_FTP> <SENHA_ROOT_XEN>
+# Uso:
+#   ./exporta-vm-stream-silent.sh <NOME_BKP> <UUID_VM> <IP_FTP> <USER_FTP> \
+#       <SENHA_FTP> <SENHA_ROOT_XEN> [PORTA_FTP]
+#
+# Variáveis opcionais:
+#   KEEP_SNAPSHOT_ON_FAILURE=1   mantém o snapshot se a transferência falhar
+#   FTP_IP_FAMILY=4|6            força IPv4/IPv6 no curl do FTP
+#   LOG_DIR=/var/log/xen-backup  diretório dos logs
+#   CURL_CONNECT_TIMEOUT=30      timeout de conexão (segundos)
+#   CURL_STALL_TIME=300          aborta se ficar abaixo de CURL_STALL_SPEED por N s
+#   CURL_STALL_SPEED=1024        limite de velocidade para detectar travamento (B/s)
+#
+# Requer: bash, curl e xe (executar no dom0 do XCP-ng/XenServer).
+#
+# O upload é feito para "<arquivo>.part" e renomeado para "<arquivo>.xva"
+# somente depois de o tamanho remoto ser conferido com o tamanho enviado.
 
-# Se qualquer parte do pipe falhar, o script assume erro
-set -o pipefail
+set -Eeuo pipefail
+umask 077
 
-# Parâmetros
+# ----------------------------- parâmetros -----------------------------
+if [ "$#" -lt 6 ] || [ "$#" -gt 7 ]; then
+    echo "ERRO: Número incorreto de parâmetros." >&2
+    echo "Uso: $0 <Nome> <UUID_VM> <IP_FTP> <User_FTP> <Pass_FTP> <Pass_Root_Xen> [Porta_FTP]" >&2
+    exit 1
+fi
+
 NOME_VM=$1
 VM_UUID=$2
 FTP_IP=$3
@@ -17,78 +38,354 @@ FTP_USER=$4
 FTP_PASS=$5
 XEN_USER="root"
 XEN_PASS=$6
-FTP_PORT=${7:-21} # Usa a porta 21 se não informar o 7º parâmetro
+FTP_PORT=${7:-21}
 
-if [ $# -lt 6 ] || [ $# -gt 7 ]; then
-    echo "ERRO: Número incorreto de parâmetros."
-    echo "Uso: $0 <Nome> <UUID_VM> <IP_FTP> <User_FTP> <Pass_FTP> <Pass_Root_Xen> [Porta_FTP]"
+for cmd in xe curl; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERRO: comando '$cmd' não encontrado no PATH." >&2
+        exit 1
+    fi
+done
+
+if ! [[ "$FTP_PORT" =~ ^[0-9]+$ ]]; then
+    echo "ERRO: porta FTP inválida: $FTP_PORT" >&2
     exit 1
 fi
 
-### Marcação de tempo
-DATA_INICIAL=$(date +%s)
-DATA_ARQUIVO=$(date +%d-%m-%Y_%H-%M-%S)
-ARQUIVO_FINAL="${NOME_VM}_${DATA_ARQUIVO}.xva"
+NOME_VM_SAFE=${NOME_VM//[^A-Za-z0-9._-]/_}
+[ -n "$NOME_VM_SAFE" ] || NOME_VM_SAFE="VM"
 
-echo "========================================================"
-echo "INICIANDO BACKUP (MODO SILENCIOSO)"
-echo "VM UUID: $VM_UUID"
-echo "Destino: $ARQUIVO_FINAL"
-echo "Data:    $(date)"
-echo "========================================================"
+RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+ARQUIVO_FINAL="${NOME_VM_SAFE}_${RUN_ID}.xva"
+ARQUIVO_TEMP="${ARQUIVO_FINAL}.part"
 
-# 1. Configura URL do FTP
-if [[ $FTP_IP =~ ":" ]]; then
-    FTP_URL="ftp://[${FTP_IP}]:${FTP_PORT}/${ARQUIVO_FINAL}"
-    CURL_OPTS="-g --ftp-create-dirs" 
+# ------------------------------- log ----------------------------------
+LOG_DIR="${LOG_DIR:-/var/log/xen-backup}"
+if ! mkdir -p "$LOG_DIR" 2>/dev/null || [ ! -w "$LOG_DIR" ]; then
+    LOG_DIR="${TMPDIR:-/tmp}/xen-backup"
+    mkdir -p "$LOG_DIR"
+fi
+LOG_FILE="${LOG_DIR}/${NOME_VM_SAFE}_${RUN_ID}.log"
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log() {
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+format_duration() {
+    local s=${1:-0}
+    printf '%02d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+}
+
+human_bytes() {
+    awk -v b="${1:-0}" 'BEGIN {
+        split("B KiB MiB GiB TiB", u, " ");
+        i = 1;
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf "%.2f %s", b, u[i]
+    }'
+}
+
+# --------------------------- estado e limpeza -------------------------
+SNAP_UUID=""
+SIZE_FILE=""
+UPLOAD_STARTED=0
+UPLOAD_FINALIZED=0
+TRANSFER_START=0
+TRANSFER_END=0
+START_EPOCH=$(date +%s)
+
+remove_snapshot() {
+    [ -n "${SNAP_UUID:-}" ] || return 0
+
+    if xe snapshot-uninstall uuid="$SNAP_UUID" force=true >/dev/null 2>&1; then
+        log "Snapshot removido: $SNAP_UUID"
+        SNAP_UUID=""
+    elif xe vm-uninstall uuid="$SNAP_UUID" force=true >/dev/null 2>&1; then
+        log "Snapshot removido (vm-uninstall): $SNAP_UUID"
+        SNAP_UUID=""
+    else
+        log "AVISO: falha ao remover snapshot $SNAP_UUID."
+        log "       Remova manualmente: xe snapshot-uninstall uuid=$SNAP_UUID force=true"
+    fi
+    return 0
+}
+
+delete_remote_temp() {
+    [ -n "${FTP_URL_TEMP:-}" ] || return 0
+    if curl -sS -o /dev/null --connect-timeout 10 --max-time 30 \
+            ${CURL_IP_OPT:-} ${FTP_GLOB_OPT:-} \
+            --user "${FTP_USER}:${FTP_PASS}" \
+            --quote "DELE /${ARQUIVO_TEMP}" \
+            "${FTP_BASE_URL}" 2>/dev/null; then
+        log "Arquivo parcial removido do destino: ${ARQUIVO_TEMP}"
+    else
+        log "AVISO: não foi possível remover ${ARQUIVO_TEMP} do destino."
+    fi
+    return 0
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+
+    if [ -n "${SIZE_FILE:-}" ]; then
+        rm -f "$SIZE_FILE" 2>/dev/null || true
+    fi
+
+    if [ -n "${SNAP_UUID:-}" ]; then
+        case "${KEEP_SNAPSHOT_ON_FAILURE:-0}" in
+            1|true|yes)
+                if [ "$rc" -eq 0 ]; then
+                    remove_snapshot || true
+                else
+                    log "Snapshot mantido para retry: $SNAP_UUID"
+                    log "Para remover: xe snapshot-uninstall uuid=$SNAP_UUID force=true"
+                fi
+                ;;
+            *)
+                remove_snapshot || true
+                ;;
+        esac
+    fi
+
+    if [ "${UPLOAD_FINALIZED:-0}" -ne 1 ] && [ "${UPLOAD_STARTED:-0}" -eq 1 ]; then
+        delete_remote_temp || true
+    fi
+
+    exit "$rc"
+}
+
+on_signal() {
+    log "Interrupção recebida; encerrando..."
+    exit 130
+}
+
+trap cleanup EXIT
+trap on_signal INT TERM HUP
+
+SIZE_FILE=$(mktemp "${TMPDIR:-/tmp}/xen-bkp-size.XXXXXX")
+
+# ----------------------------- início --------------------------------
+log "========================================================"
+log "INICIANDO BACKUP (MODO SILENCIOSO - FASE 1)"
+log "VM:      $NOME_VM ($VM_UUID)"
+log "Destino: $ARQUIVO_FINAL"
+log "Log:     $LOG_FILE"
+log "Data:    $(date)"
+log "========================================================"
+
+# --------------------------- validação da VM --------------------------
+if ! VM_NAME=$(xe vm-param-get uuid="$VM_UUID" param-name=name-label 2>/dev/null); then
+    log "ERRO: VM $VM_UUID não encontrada."
+    exit 1
+fi
+
+IS_TEMPLATE=$(xe vm-param-get uuid="$VM_UUID" param-name=is-a-template 2>/dev/null || echo "false")
+IS_CONTROL=$(xe vm-param-get uuid="$VM_UUID" param-name=is-control-domain 2>/dev/null || echo "false")
+IS_SNAPSHOT=$(xe vm-param-get uuid="$VM_UUID" param-name=is-a-snapshot 2>/dev/null || echo "false")
+POWER_STATE=$(xe vm-param-get uuid="$VM_UUID" param-name=power-state 2>/dev/null || echo "unknown")
+
+if [ "$IS_TEMPLATE" = "true" ] || [ "$IS_CONTROL" = "true" ]; then
+    log "ERRO: o UUID informado é um template ou o dom0; informe uma VM."
+    exit 1
+fi
+
+if [ "$IS_SNAPSHOT" = "true" ]; then
+    log "ERRO: o UUID informado já é um snapshot; informe a VM original."
+    exit 1
+fi
+
+log "VM encontrada: $VM_NAME (power-state=$POWER_STATE)"
+
+# --------------------------- URL do FTP -------------------------------
+case "${FTP_IP_FAMILY:-}" in
+    4|6) CURL_IP_OPT="-${FTP_IP_FAMILY}" ;;
+    "")  CURL_IP_OPT="" ;;
+    *)   log "ERRO: FTP_IP_FAMILY deve ser 4 ou 6."; exit 1 ;;
+esac
+
+if [[ "$FTP_IP" == *:* ]]; then
+    FTP_HOSTPORT="[${FTP_IP}]:${FTP_PORT}"
+    FTP_GLOB_OPT="-g"
 else
-    FTP_URL="ftp://${FTP_IP}:${FTP_PORT}/${ARQUIVO_FINAL}"
-    CURL_OPTS="--ftp-create-dirs"
+    FTP_HOSTPORT="${FTP_IP}:${FTP_PORT}"
+    FTP_GLOB_OPT=""
 fi
 
-# 2. Cria Snapshot
-echo "[1/3] Criando snapshot da VM..."
-SNAP_UUID=$(xe vm-snapshot uuid="$VM_UUID" new-name-label="SNAPSHOT_BKP_${NOME_VM}")
+FTP_BASE_URL="ftp://${FTP_HOSTPORT}/"
+FTP_URL="${FTP_BASE_URL}${ARQUIVO_FINAL}"
+FTP_URL_TEMP="${FTP_BASE_URL}${ARQUIVO_TEMP}"
 
-if [ -z "$SNAP_UUID" ]; then
-    echo "ERRO: Falha ao criar snapshot. Verifique espaço no SR ou estado da VM."
+# --------------------------- opções do curl ---------------------------
+CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-30}"
+CURL_STALL_TIME="${CURL_STALL_TIME:-300}"
+CURL_STALL_SPEED="${CURL_STALL_SPEED:-1024}"
+
+XEN_CURL_OPTS=(
+    -k -L --location-trusted --fail --proto-redir =https
+    -sS --connect-timeout "$CURL_CONNECT_TIMEOUT"
+    --speed-time "$CURL_STALL_TIME" --speed-limit "$CURL_STALL_SPEED"
+    --keepalive-time 60
+)
+
+FTP_CURL_OPTS=(
+    -sS --connect-timeout "$CURL_CONNECT_TIMEOUT"
+    --speed-time "$CURL_STALL_TIME" --speed-limit "$CURL_STALL_SPEED"
+    --keepalive-time 60 --ftp-pasv --ftp-create-dirs
+)
+
+# --------------------------- snapshot --------------------------------
+SNAP_NAME="SNAPSHOT_BKP_${NOME_VM_SAFE}_${RUN_ID}"
+log "[1/4] Criando snapshot da VM..."
+
+if ! SNAP_UUID=$(xe vm-snapshot uuid="$VM_UUID" new-name-label="$SNAP_NAME" 2>/dev/null); then
+    log "ERRO: falha ao criar snapshot. Verifique espaço no SR, estado da VM e snapshots existentes."
     exit 1
 fi
 
-xe template-param-set is-a-template=false ha-always-run=false uuid=$SNAP_UUID
+SNAP_UUID=$(printf '%s' "$SNAP_UUID" | tr -d '[:space:]')
+if ! [[ "$SNAP_UUID" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+    log "ERRO: xe vm-snapshot retornou um UUID inválido: '$SNAP_UUID'"
+    exit 1
+fi
+log "Snapshot criado: $SNAP_UUID"
 
-# 3. O Stream via HTTP (Silencioso)
-echo "[2/3] Transferindo dados (Isso pode demorar, o terminal ficará parado)..."
+if ! xe snapshot-param-set uuid="$SNAP_UUID" is-a-template=false >/dev/null 2>&1; then
+    log "AVISO: snapshot-param-set falhou; tentando template-param-set..."
+    if ! xe template-param-set uuid="$SNAP_UUID" is-a-template=false ha-always-run=false >/dev/null 2>&1; then
+        log "AVISO: não foi possível ajustar o snapshot; seguindo com o export."
+    fi
+fi
 
-# URL de Exportação
+# --------------------------- transferência ---------------------------
 XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
+log "[2/4] Transferindo dados (o terminal ficará parado)..."
+log "      Origem:  $XEN_EXPORT_URL"
+log "      Destino: $FTP_URL_TEMP"
 
-# EXPLICANDO AS FLAGS NOVAS:
-# -k : Ignora SSL (localhost)
-# -u : Usuário e Senha
-# -s : Silent (Não mostra barra de progresso nem tabela)
-# -S : Show Errors (Se der erro, imprime na tela mesmo estando em modo silent)
+UPLOAD_STARTED=1
+TRANSFER_START=$(date +%s)
+set +e
+curl "${XEN_CURL_OPTS[@]}" \
+     -u "${XEN_USER}:${XEN_PASS}" \
+     "$XEN_EXPORT_URL" \
+  | curl "${FTP_CURL_OPTS[@]}" \
+         $CURL_IP_OPT $FTP_GLOB_OPT \
+         --user "${FTP_USER}:${FTP_PASS}" \
+         -T - \
+         -w '%{size_upload}\n' \
+         "$FTP_URL_TEMP" > "$SIZE_FILE"
+PIPE_STATUS=("${PIPESTATUS[@]}")
+set -e
+TRANSFER_END=$(date +%s)
 
-curl -k -u "${XEN_USER}:${XEN_PASS}" -fsS "${XEN_EXPORT_URL}" | \
-curl $CURL_OPTS --user "$FTP_USER:$FTP_PASS" -T - -sS "$FTP_URL"
+RC_XEN=${PIPE_STATUS[0]:-1}
+RC_FTP=${PIPE_STATUS[1]:-1}
 
-STATUS_PIPE=$?
+SIZE_SENT=$(tr -cd '0-9' < "$SIZE_FILE" 2>/dev/null || true)
+SIZE_SENT=${SIZE_SENT:-0}
 
-# 4. Limpeza e Relatório
-echo -e "\n[3/3] Removendo snapshot..."
-xe vm-uninstall uuid=$SNAP_UUID force=true > /dev/null
-
-DATA_FINAL=$(date +%s)
-TEMPO_GASTO=$((DATA_FINAL - DATA_INICIAL))
-TEMPO_FORMATADO=$(date -d@$TEMPO_GASTO -u +%H:%M:%S)
-
-echo "--------------------------------------------------------"
-if [ $STATUS_PIPE -eq 0 ]; then
-    echo "SUCESSO: Backup finalizado!"
-    echo "Arquivo: $ARQUIVO_FINAL"
-    echo "Tempo:   $TEMPO_FORMATADO"
-else
-    echo "FALHA: Ocorreu um erro durante a transferência."
+if [ "$RC_XEN" -ne 0 ] || [ "$RC_FTP" -ne 0 ]; then
+    log "ERRO: transferência falhou (export=$RC_XEN, ftp=$RC_FTP, bytes=$SIZE_SENT)."
     exit 1
 fi
-echo "--------------------------------------------------------"
+
+if [ "$SIZE_SENT" -le 0 ]; then
+    log "ERRO: nenhum byte foi enviado."
+    exit 1
+fi
+
+# --------------------------- verificação -----------------------------
+ftp_size() {
+    local url=$1
+    curl -sS $CURL_IP_OPT $FTP_GLOB_OPT --head \
+         --user "${FTP_USER}:${FTP_PASS}" \
+         "$url" 2>/dev/null \
+      | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); print $2; exit }' \
+      | tr -cd '0-9'
+}
+
+log "[3/4] Verificando tamanho no destino..."
+
+REMOTE_TEMP=$(ftp_size "$FTP_URL_TEMP" || true)
+
+if [ -n "$REMOTE_TEMP" ] && [ "$REMOTE_TEMP" -ne "$SIZE_SENT" ]; then
+    log "ERRO: tamanho remoto ($REMOTE_TEMP) diferente do enviado ($SIZE_SENT)."
+    exit 1
+fi
+
+if [ -z "$REMOTE_TEMP" ]; then
+    log "AVISO: o servidor FTP não informou o tamanho (SIZE); não foi possível validar."
+else
+    log "Tamanho confirmado no destino: $REMOTE_TEMP bytes."
+fi
+
+log "Renomeando arquivo parcial para o nome final..."
+RENAME_RC=0
+curl -sS -o /dev/null $CURL_IP_OPT $FTP_GLOB_OPT \
+     --user "${FTP_USER}:${FTP_PASS}" \
+     --quote "RNFR /${ARQUIVO_TEMP}" \
+     --quote "RNTO /${ARQUIVO_FINAL}" \
+     "$FTP_BASE_URL" || RENAME_RC=$?
+
+UPLOAD_FINALIZED=1
+log "Arquivo final: $FTP_URL"
+
+REMOTE_FINAL=$(ftp_size "$FTP_URL" || true)
+
+if [ -n "$REMOTE_FINAL" ] && [ "$REMOTE_FINAL" -ne "$SIZE_SENT" ]; then
+    log "ERRO: após o rename, o tamanho remoto ($REMOTE_FINAL) difere do enviado ($SIZE_SENT)."
+    log "       Removendo ${ARQUIVO_FINAL} para não deixar um backup inválido."
+    if curl -sS -o /dev/null $CURL_IP_OPT $FTP_GLOB_OPT \
+            --user "${FTP_USER}:${FTP_PASS}" \
+            --quote "DELE /${ARQUIVO_FINAL}" \
+            "${FTP_BASE_URL}" >/dev/null 2>&1; then
+        log "Arquivo inválido removido do destino."
+    else
+        log "AVISO: não foi possível remover ${ARQUIVO_FINAL}; remova manualmente."
+    fi
+    exit 1
+fi
+
+if [ "$RENAME_RC" -ne 0 ]; then
+    if [ -n "$REMOTE_FINAL" ] && [ "$REMOTE_FINAL" -eq "$SIZE_SENT" ]; then
+        log "AVISO: curl retornou $RENAME_RC no rename, mas o arquivo final confere."
+    else
+        UPLOAD_FINALIZED=0
+        log "ERRO: falha ao renomear ${ARQUIVO_TEMP} para ${ARQUIVO_FINAL}."
+        exit 1
+    fi
+fi
+
+if [ -z "$REMOTE_FINAL" ]; then
+    log "AVISO: não foi possível confirmar o tamanho final (SIZE indisponível)."
+fi
+
+# --------------------------- relatório -------------------------------
+END_EPOCH=$(date +%s)
+ELAPSED=$((END_EPOCH - START_EPOCH))
+[ "$ELAPSED" -gt 0 ] || ELAPSED=1
+
+TRANSFER_ELAPSED=$((TRANSFER_END - TRANSFER_START))
+[ "$TRANSFER_ELAPSED" -gt 0 ] || TRANSFER_ELAPSED=1
+
+SPEED=$(awk -v b="$SIZE_SENT" -v s="$TRANSFER_ELAPSED" 'BEGIN {
+    printf "%.2f MB/s (%.1f Mbps)", b / s / 1000000, (b * 8) / s / 1000000
+}')
+
+log "[4/4] Removendo snapshot..."
+remove_snapshot || true
+
+log "========================================================"
+log "SUCESSO: backup finalizado e verificado."
+log "Arquivo: $ARQUIVO_FINAL"
+log "Bytes:   $SIZE_SENT ($(human_bytes "$SIZE_SENT"))"
+log "Tempo:   $(format_duration "$ELAPSED") total, $(format_duration "$TRANSFER_ELAPSED") de envio"
+log "Média:   $SPEED"
+log "Log:     $LOG_FILE"
+if [ -n "${SNAP_UUID:-}" ]; then
+    log "AVISO: o snapshot $SNAP_UUID ainda existe no host; remova manualmente."
+fi
+log "========================================================"
