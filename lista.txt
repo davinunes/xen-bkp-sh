@@ -1,0 +1,13 @@
+bash expvm.sh WifimanSpeedTest 7925cd1f-520e-6eb9-5eef-365c62224846
+bash expvm.sh SyncGit 989d5a49-9612-e44c-48b1-d62b76c9b65c
+bash expvm.sh TheDude e28156f8-ed7e-d43f-77ae-4c834431b9e0
+bash expvm.sh RPKI 92c2fc28-9a19-dcdb-7e4c-fb0a3265290f
+bash expvm.sh PRTG 5a761b54-d157-e0bf-95cc-bc9756dfa3cb
+bash expvm.sh ISSABEL 12dba56f-b9f6-f7c0-deec-027bff81067d
+bash expvm.sh IXC e7326fc4-78f4-a6af-1820-555046fb829b
+bash expvm.sh NetBox 3bb06c80-c795-0de7-4e13-413cc0183b6e
+bash expvm.sh recMan c066c0e3-52a0-9c4e-0bb6-8c50e5a301a8
+bash expvm.sh nPerf 2703c6c0-5f3b-963c-1424-3fe501be1a26
+
+bash expvm.sh DNS 6fce0d71-70b3-14b6-817c-4ec544322a26
+bash expvm.sh eti e63e52c3-576f-be8e-050a-24d2f6f754ba
