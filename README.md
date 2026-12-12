@@ -49,10 +49,13 @@ chmod 600 /root/xen-bkp.conf
 Também é possível passar as variáveis por ambiente:
 
 ```bash
-FTP_IP='2804:6368:c0:810::200' FTP_PORT='21021' \
+FTP_IP='2804:6368:c0:810::200' FTP_PORT='21021' FTP_DIR='XCP-NG' \
 FTP_USER='usuario' FTP_PASS='senha' XEN_PASS='senha_root' \
 bash xen-bkp-menu.sh
 ```
+
+`FTP_DIR` é a subpasta no FTP (vazio = raiz do usuário). Exemplo:
+`FTP_DIR='XCP-NG'` grava em `/XCP-NG/` e cria a pasta no primeiro upload.
 
 No modo interativo, o que faltar é perguntado na hora (senhas sem eco).
 
@@ -96,6 +99,8 @@ bbbbbbbb-1111-2222-3333-444444444444
 ## Observações
 
 - Os backups são sequenciais, como no `bkpall.sh`.
+- `FTP_DIR` também funciona ao chamar o `exporta-vm-stream-silent.sh` direto:
+  `FTP_DIR='XCP-NG' bash exporta-vm-stream-silent.sh ...`
 - `--stop-on-error` para no primeiro erro; sem ele, o batch continua e retorna
   código diferente de zero se alguma VM falhar.
 - Sem `--yes`, o modo batch pede confirmação; em cron use `--yes` (sem stdin,

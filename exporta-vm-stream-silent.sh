@@ -10,6 +10,7 @@
 #
 # Variáveis opcionais:
 #   KEEP_SNAPSHOT_ON_FAILURE=1   mantém o snapshot se a transferência falhar
+#   FTP_DIR=XCP-NG               subpasta no FTP (padrão: raiz)
 #   FTP_IP_FAMILY=4|6            força IPv4/IPv6 no curl do FTP
 #   LOG_DIR=/var/log/xen-backup  diretório dos logs
 #   CURL_CONNECT_TIMEOUT=30      timeout de conexão (segundos)
@@ -50,6 +51,25 @@ done
 if ! [[ "$FTP_PORT" =~ ^[0-9]+$ ]]; then
     echo "ERRO: porta FTP inválida: $FTP_PORT" >&2
     exit 1
+fi
+
+# Subpasta opcional no FTP (ex.: XCP-NG). Vazio = raiz do usuário FTP.
+FTP_DIR="${FTP_DIR:-}"
+FTP_DIR="${FTP_DIR#/}"
+FTP_DIR="${FTP_DIR%/}"
+if [ -n "$FTP_DIR" ]; then
+    FTP_DIR=$(printf '%s' "$FTP_DIR" | tr -s '/')
+    if ! [[ "$FTP_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+        echo "ERRO: FTP_DIR contém caracteres inválidos: $FTP_DIR" >&2
+        echo "      Use apenas letras, números, ponto, hífen, underscore e barra." >&2
+        exit 1
+    fi
+    case "/${FTP_DIR}/" in
+        */../*|*/./*)
+            echo "ERRO: FTP_DIR não pode conter os segmentos '.' ou '..'." >&2
+            exit 1
+            ;;
+    esac
 fi
 
 NOME_VM_SAFE=${NOME_VM//[^A-Za-z0-9._-]/_}
@@ -117,7 +137,7 @@ delete_remote_temp() {
     if curl -sS -o /dev/null --connect-timeout 10 --max-time 30 \
             ${CURL_IP_OPT:-} ${FTP_GLOB_OPT:-} \
             --user "${FTP_USER}:${FTP_PASS}" \
-            --quote "DELE /${ARQUIVO_TEMP}" \
+            --quote "DELE ${FTP_REMOTE_DIR}/${ARQUIVO_TEMP}" \
             "${FTP_BASE_URL}" 2>/dev/null; then
         log "Arquivo parcial removido do destino: ${ARQUIVO_TEMP}"
     else
@@ -172,6 +192,7 @@ log "========================================================"
 log "INICIANDO BACKUP (MODO SILENCIOSO - FASE 1)"
 log "VM:      $NOME_VM ($VM_UUID)"
 log "Destino: $ARQUIVO_FINAL"
+log "Pasta:   ${FTP_DIR:-/}"
 log "Log:     $LOG_FILE"
 log "Data:    $(date)"
 log "========================================================"
@@ -215,6 +236,11 @@ else
 fi
 
 FTP_BASE_URL="ftp://${FTP_HOSTPORT}/"
+FTP_REMOTE_DIR=""
+if [ -n "$FTP_DIR" ]; then
+    FTP_BASE_URL="${FTP_BASE_URL}${FTP_DIR}/"
+    FTP_REMOTE_DIR="/${FTP_DIR}"
+fi
 FTP_URL="${FTP_BASE_URL}${ARQUIVO_FINAL}"
 FTP_URL_TEMP="${FTP_BASE_URL}${ARQUIVO_TEMP}"
 
@@ -326,8 +352,8 @@ log "Renomeando arquivo parcial para o nome final..."
 RENAME_RC=0
 curl -sS -o /dev/null $CURL_IP_OPT $FTP_GLOB_OPT \
      --user "${FTP_USER}:${FTP_PASS}" \
-     --quote "RNFR /${ARQUIVO_TEMP}" \
-     --quote "RNTO /${ARQUIVO_FINAL}" \
+     --quote "RNFR ${FTP_REMOTE_DIR}/${ARQUIVO_TEMP}" \
+     --quote "RNTO ${FTP_REMOTE_DIR}/${ARQUIVO_FINAL}" \
      "$FTP_BASE_URL" || RENAME_RC=$?
 
 UPLOAD_FINALIZED=1
@@ -340,7 +366,7 @@ if [ -n "$REMOTE_FINAL" ] && [ "$REMOTE_FINAL" -ne "$SIZE_SENT" ]; then
     log "       Removendo ${ARQUIVO_FINAL} para não deixar um backup inválido."
     if curl -sS -o /dev/null $CURL_IP_OPT $FTP_GLOB_OPT \
             --user "${FTP_USER}:${FTP_PASS}" \
-            --quote "DELE /${ARQUIVO_FINAL}" \
+            --quote "DELE ${FTP_REMOTE_DIR}/${ARQUIVO_FINAL}" \
             "${FTP_BASE_URL}" >/dev/null 2>&1; then
         log "Arquivo inválido removido do destino."
     else

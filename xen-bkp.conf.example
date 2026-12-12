@@ -10,6 +10,10 @@ FTP_PORT='21021'
 FTP_USER='usuario'
 FTP_PASS='senha'
 
+# Subpasta no FTP (vazio = raiz do usuário). Ex.: XCP-NG
+# A pasta é criada automaticamente no primeiro upload.
+FTP_DIR='XCP-NG'
+
 # Senha do root local do XCP-ng (usada no acesso a https://localhost/export)
 XEN_PASS='senha_root'
 

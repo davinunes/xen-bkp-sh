@@ -34,6 +34,7 @@ FTP_USER="${FTP_USER:-}"
 FTP_PASS="${FTP_PASS:-}"
 XEN_PASS="${XEN_PASS:-}"
 FTP_PORT="${FTP_PORT:-}"
+FTP_DIR="${FTP_DIR:-}"
 FTP_IP_FAMILY="${FTP_IP_FAMILY:-}"
 KEEP_SNAPSHOT_ON_FAILURE="${KEEP_SNAPSHOT_ON_FAILURE:-}"
 
@@ -72,7 +73,7 @@ Opções:
 
 Variáveis aceitas:
   FTP_IP FTP_PORT FTP_USER FTP_PASS XEN_PASS
-  FTP_IP_FAMILY KEEP_SNAPSHOT_ON_FAILURE LOG_DIR BACKUP_SCRIPT
+  FTP_DIR FTP_IP_FAMILY KEEP_SNAPSHOT_ON_FAILURE LOG_DIR BACKUP_SCRIPT
 
 Exemplos:
   bash xen-bkp-menu.sh
@@ -389,10 +390,15 @@ apply_index_selection() {
 # ------------------------- execução do backup -------------------------
 
 ftp_base_display() {
+    local dir=""
+    if [ -n "${FTP_DIR:-}" ]; then
+        dir="/${FTP_DIR}"
+    fi
+
     if [[ "$FTP_IP" == *:* ]]; then
-        printf 'ftp://[%s]:%s/' "$FTP_IP" "$FTP_PORT"
+        printf 'ftp://[%s]:%s%s/' "$FTP_IP" "$FTP_PORT" "$dir"
     else
-        printf 'ftp://%s:%s/' "$FTP_IP" "$FTP_PORT"
+        printf 'ftp://%s:%s%s/' "$FTP_IP" "$FTP_PORT" "$dir"
     fi
 }
 
@@ -430,6 +436,13 @@ ensure_config() {
         die "FTP_PORT inválida: $FTP_PORT"
     fi
 
+    FTP_DIR="${FTP_DIR#/}"
+    FTP_DIR="${FTP_DIR%/}"
+    FTP_DIR=$(printf '%s' "$FTP_DIR" | tr -s '/')
+    if [ -n "$FTP_DIR" ] && ! [[ "$FTP_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+        die "FTP_DIR contém caracteres inválidos: $FTP_DIR"
+    fi
+
     case "${FTP_IP_FAMILY:-}" in
         ""|4|6) ;;
         *) die "FTP_IP_FAMILY deve ser 4 ou 6." ;;
@@ -442,6 +455,7 @@ prepare_env() {
     LOG_DIR=${LOG_DIR:-/var/log/xen-backup}
     export LOG_DIR
     export FTP_IP_FAMILY
+    export FTP_DIR
     export KEEP_SNAPSHOT_ON_FAILURE
 
     if [ -n "${CURL_CONNECT_TIMEOUT:-}" ]; then export CURL_CONNECT_TIMEOUT; fi
