@@ -4,6 +4,10 @@ bkpall.sh: Chama várias vezes o arquivo bkp-vm.sh
 
 bkp-vm.sh: recebe como parâmetro um uid e uma string e executa backup de uma vm no xenserver
 
+xen-bkp-menu.sh: menu interativo (ou modo batch) para escolher VMs do XCP-ng e
+fazer backup com o exporta-vm-stream-silent.sh, usando a XenAPI via
+`xe` + stream HTTP para o FTP.
+
 telegram.sh: é utilizado pelos outros scripts para enviar mensagens via telegram
 
 mnt.sh: deleta arquivos de backup muito antigos
@@ -25,3 +29,77 @@ log.sh: é utilizado pelo mnt.sh para escrever log
 57 03 * * 1-5 bash /root/bkp.sh SisGep 05981513-3dc5-4b06-9ec7-07859e410152
 57 02 * * 1-5 bash /root/bkp2.sh SisGep2 05981513-3dc5-4b06-9ec7-07859e410152
 ```
+
+# xen-bkp-menu.sh
+
+Roda no dom0 do XCP-ng como root. Lê as VMs via `xe vm-list`, filtra
+templates, dom0 e snapshots, e chama o `exporta-vm-stream-silent.sh` para cada
+VM escolhida. O backup usa snapshot, envia para `<arquivo>.part`, confere o
+tamanho no FTP e só então renomeia para `.xva`.
+
+## Configuração
+
+Copie o exemplo e ajuste:
+
+```bash
+cp xen-bkp.conf.example /root/xen-bkp.conf
+chmod 600 /root/xen-bkp.conf
+```
+
+Também é possível passar as variáveis por ambiente:
+
+```bash
+FTP_IP='2804:6368:c0:810::200' FTP_PORT='21021' \
+FTP_USER='usuario' FTP_PASS='senha' XEN_PASS='senha_root' \
+bash xen-bkp-menu.sh
+```
+
+No modo interativo, o que faltar é perguntado na hora (senhas sem eco).
+
+## Uso
+
+```bash
+bash xen-bkp-menu.sh                 # menu interativo
+bash xen-bkp-menu.sh --list          # só lista as VMs elegíveis
+bash xen-bkp-menu.sh --sr-list       # espaço dos SRs
+bash xen-bkp-menu.sh --cleanup-snapshots
+
+# Batch (cron)
+bash xen-bkp-menu.sh --config /root/xen-bkp.conf --backup-all --yes
+bash xen-bkp-menu.sh --config /root/xen-bkp.conf --plan /root/plano.txt --yes
+
+# Simulação sem enviar nada
+bash xen-bkp-menu.sh --config /root/xen-bkp.conf --backup-all --yes --dry-run
+```
+
+No menu, os comandos são:
+
+- `1 3-5` seleciona (substitui a seleção), `+2` adiciona, `-2` remove
+- `a` todas as visíveis, `n` limpa, `l` lista as selecionadas
+- `/texto` filtra por nome, `/` limpa o filtro
+- `r` executa, `q` sai
+
+## Plano de backup
+
+Arquivo texto, uma VM por linha:
+
+```
+# nome_do_arquivo|uuid
+web01|aaaaaaaa-1111-2222-3333-444444444444
+bbbbbbbb-1111-2222-3333-444444444444
+```
+
+- `nome|uuid`: usa `nome` como base do arquivo `.xva`.
+- Apenas `uuid`: o nome é buscado com `xe vm-param-get`.
+- Linhas em branco e começadas por `#` são ignoradas.
+
+## Observações
+
+- Os backups são sequenciais, como no `bkpall.sh`.
+- `--stop-on-error` para no primeiro erro; sem ele, o batch continua e retorna
+  código diferente de zero se alguma VM falhar.
+- Sem `--yes`, o modo batch pede confirmação; em cron use `--yes` (sem stdin,
+  a confirmação é negada).
+- Os logs ficam em `LOG_DIR` (padrão `/var/log/xen-backup`), um por VM.
+- `--cleanup-snapshots` remove snapshots com prefixo `SNAPSHOT_BKP_`, útil
+  quando `KEEP_SNAPSHOT_ON_FAILURE=1` deixou snapshots para retry.

@@ -1,0 +1,23 @@
+# Exemplo de configuração do xen-bkp-menu.sh
+# Copie para /root/xen-bkp.conf e ajuste. Use: chmod 600 /root/xen-bkp.conf
+#
+# Este arquivo é lido com "source" pelo bash: use apenas VARIAVEL=valor.
+# Evite espaços em volta do "=" e não use aspas desnecessárias.
+
+# Destino FTP
+FTP_IP='2804:6368:c0:810::200'
+FTP_PORT='21021'
+FTP_USER='usuario'
+FTP_PASS='senha'
+
+# Senha do root local do XCP-ng (usada no acesso a https://localhost/export)
+XEN_PASS='senha_root'
+
+# Opcional: força IPv4 (4) ou IPv6 (6) no curl do FTP. Vazio = automático.
+FTP_IP_FAMILY='6'
+
+# Opcional: mantém o snapshot se a transferência falhar (1) para permitir retry.
+KEEP_SNAPSHOT_ON_FAILURE='0'
+
+# Opcional: diretório dos logs.
+LOG_DIR='/var/log/xen-backup'
