@@ -48,6 +48,9 @@ VISIBLE=()
 SELECTED=()
 PENDING_NAMES=()
 PENDING_UUIDS=()
+PENDING_VIRTUAL=()
+PENDING_USED=()
+HAVE_DISK_SIZES=0
 
 die() {
     printf 'ERRO: %s\n' "$*" >&2
@@ -485,12 +488,79 @@ run_one() {
         "$name" "$uuid" "$FTP_IP" "$FTP_USER" "$FTP_PASS" "$XEN_PASS" "$FTP_PORT"
 }
 
+# Calcula tamanho virtual e alocado dos discos das VMs em PENDING_*.
+# Preenche PENDING_VIRTUAL/PENDING_USED (bytes) e HAVE_DISK_SIZES.
+pending_disk_sizes() {
+    local total=${#PENDING_UUIDS[@]}
+    local i
+
+    PENDING_VIRTUAL=()
+    PENDING_USED=()
+    HAVE_DISK_SIZES=0
+    for ((i = 0; i < total; i++)); do
+        PENDING_VIRTUAL[i]=0
+        PENDING_USED[i]=0
+    done
+
+    [ "$total" -gt 0 ] || return 0
+
+    local vbd_raw vbd_rows vdi_raw vdi_rows
+    vbd_raw=$(xe vbd-list params=vm-uuid,vdi-uuid,type,empty 2>/dev/null) || return 0
+    vbd_rows=$(printf '%s\n' "$vbd_raw" | xe_table vm-uuid,vdi-uuid,type,empty)
+
+    local -A vdi_index=()
+    local vmuuid vdiuuid vtype vempty
+    while IFS=$'\t' read -r vmuuid vdiuuid vtype vempty; do
+        [ -n "$vdiuuid" ] || continue
+        [ "$vtype" = "Disk" ] || continue
+        [ "$vempty" = "false" ] || continue
+        for ((i = 0; i < total; i++)); do
+            if [ "${PENDING_UUIDS[$i]}" = "$vmuuid" ]; then
+                vdi_index["$vdiuuid"]=$i
+                break
+            fi
+        done
+    done <<< "${vbd_rows:-}"
+
+    [ "${#vdi_index[@]}" -gt 0 ] || return 0
+
+    vdi_raw=$(xe vdi-list params=uuid,virtual-size,physical-utilisation 2>/dev/null) || return 0
+    vdi_rows=$(printf '%s\n' "$vdi_raw" | xe_table uuid,virtual-size,physical-utilisation)
+
+    local vuuid vsize puse idx
+    while IFS=$'\t' read -r vuuid vsize puse; do
+        [ -n "$vuuid" ] || continue
+        [ -n "${vdi_index[$vuuid]:-}" ] || continue
+        idx=${vdi_index[$vuuid]}
+        PENDING_VIRTUAL[$idx]=$(( ${PENDING_VIRTUAL[$idx]:-0} + ${vsize:-0} ))
+        PENDING_USED[$idx]=$(( ${PENDING_USED[$idx]:-0} + ${puse:-0} ))
+    done <<< "${vdi_rows:-}"
+
+    HAVE_DISK_SIZES=1
+    return 0
+}
+
 show_pending() {
     local count=${#PENDING_UUIDS[@]} i
+    local extra tv=0 tu=0
+
     for ((i = 0; i < count; i++)); do
-        printf '  %2d. %-39s %s\n' \
-            "$((i + 1))" "${PENDING_NAMES[$i]}" "${PENDING_UUIDS[$i]}"
+        extra=""
+        if [ "${HAVE_DISK_SIZES:-0}" -eq 1 ]; then
+            extra=$(printf '  %s virt / %s aloc' \
+                "$(format_gib "${PENDING_VIRTUAL[$i]:-0}")" \
+                "$(format_gib "${PENDING_USED[$i]:-0}")")
+            tv=$((tv + ${PENDING_VIRTUAL[$i]:-0}))
+            tu=$((tu + ${PENDING_USED[$i]:-0}))
+        fi
+        printf '  %2d. %-39s %s%s\n' \
+            "$((i + 1))" "${PENDING_NAMES[$i]}" "${PENDING_UUIDS[$i]}" "$extra"
     done
+
+    if [ "${HAVE_DISK_SIZES:-0}" -eq 1 ]; then
+        printf '  Total: %s virtuais, %s alocados (XVA previsto ~%s)\n' \
+            "$(format_gib "$tv")" "$(format_gib "$tu")" "$(format_gib "$tu")"
+    fi
 }
 
 confirm() {
@@ -564,6 +634,7 @@ backup_pending() {
     fi
 
     printf '\n%s\n' "$title"
+    pending_disk_sizes
     show_pending
     printf '\nDestino: %s\n' "$(ftp_base_display)"
     if [ -n "${XEN_EXPORT_MODE:-}" ]; then

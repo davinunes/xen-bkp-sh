@@ -118,6 +118,9 @@ bbbbbbbb-1111-2222-3333-444444444444
 ## Observações
 
 - Os backups são sequenciais, como no `bkpall.sh`.
+- Antes de confirmar, o resumo mostra o tamanho **virtual** e **alocado** dos
+  discos de cada VM e o total; o "XVA previsto" usa a soma dos blocos alocados
+  (pode variar conforme snapshots e overhead do formato).
 - `FTP_DIR` também funciona ao chamar o `exporta-vm-stream-silent.sh` direto:
   `FTP_DIR='XCP-NG' bash exporta-vm-stream-silent.sh ...`
 - `--stop-on-error` para no primeiro erro; sem ele, o batch continua e retorna
