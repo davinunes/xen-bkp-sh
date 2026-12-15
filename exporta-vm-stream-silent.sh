@@ -12,6 +12,7 @@
 #   KEEP_SNAPSHOT_ON_FAILURE=1   mantém o snapshot se a transferência falhar
 #   FTP_DIR=XCP-NG               subpasta no FTP (padrão: raiz)
 #   FTP_IP_FAMILY=4|6            força IPv4/IPv6 no curl do FTP
+#   XEN_EXPORT_SCHEME=http|https transporte até o XAPI local (padrão: http)
 #   LOG_DIR=/var/log/xen-backup  diretório dos logs
 #   CURL_CONNECT_TIMEOUT=30      timeout de conexão (segundos)
 #   CURL_STALL_TIME=300          aborta se ficar abaixo de CURL_STALL_SPEED por N s
@@ -71,6 +72,17 @@ if [ -n "$FTP_DIR" ]; then
             ;;
     esac
 fi
+
+# Transporte até o XAPI local: http (sem TLS) ou https.
+# O tráfego é de loopback; http evita o custo de TLS no core do dom0.
+XEN_EXPORT_SCHEME="${XEN_EXPORT_SCHEME:-http}"
+case "$XEN_EXPORT_SCHEME" in
+    http|https) ;;
+    *)
+        echo "ERRO: XEN_EXPORT_SCHEME deve ser http ou https." >&2
+        exit 1
+        ;;
+esac
 
 NOME_VM_SAFE=${NOME_VM//[^A-Za-z0-9._-]/_}
 [ -n "$NOME_VM_SAFE" ] || NOME_VM_SAFE="VM"
@@ -249,8 +261,16 @@ CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-30}"
 CURL_STALL_TIME="${CURL_STALL_TIME:-300}"
 CURL_STALL_SPEED="${CURL_STALL_SPEED:-1024}"
 
+# Em http, o XAPI pode redirecionar para outro host; aceitamos http e https
+# no redirect. Em https, mantemos apenas https como antes.
+if [ "$XEN_EXPORT_SCHEME" = "http" ]; then
+    XEN_PROTO_REDIR="=http,https"
+else
+    XEN_PROTO_REDIR="=https"
+fi
+
 XEN_CURL_OPTS=(
-    -k -L --location-trusted --fail --proto-redir =https
+    -k -L --location-trusted --fail --proto-redir "$XEN_PROTO_REDIR"
     -sS --connect-timeout "$CURL_CONNECT_TIMEOUT"
     --speed-time "$CURL_STALL_TIME" --speed-limit "$CURL_STALL_SPEED"
     --keepalive-time 60
@@ -286,8 +306,13 @@ if ! xe snapshot-param-set uuid="$SNAP_UUID" is-a-template=false >/dev/null 2>&1
 fi
 
 # --------------------------- transferência ---------------------------
-XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
+if [ "$XEN_EXPORT_SCHEME" = "http" ]; then
+    XEN_EXPORT_URL="http://127.0.0.1/export?uuid=${SNAP_UUID}"
+else
+    XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
+fi
 log "[2/4] Transferindo dados (o terminal ficará parado)..."
+log "      XAPI:    $XEN_EXPORT_SCHEME (${XEN_EXPORT_URL%%/export*})"
 log "      Origem:  $XEN_EXPORT_URL"
 log "      Destino: $FTP_URL_TEMP"
 

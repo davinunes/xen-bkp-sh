@@ -17,6 +17,9 @@ FTP_DIR='XCP-NG'
 # Senha do root local do XCP-ng (usada no acesso a https://localhost/export)
 XEN_PASS='senha_root'
 
+# Opcional: transporte até o XAPI local: 'http' (padrão, sem TLS) ou 'https'.
+XEN_EXPORT_SCHEME='http'
+
 # Opcional: força IPv4 (4) ou IPv6 (6) no curl do FTP. Vazio = automático.
 FTP_IP_FAMILY='6'
 

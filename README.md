@@ -57,6 +57,10 @@ bash xen-bkp-menu.sh
 `FTP_DIR` é a subpasta no FTP (vazio = raiz do usuário). Exemplo:
 `FTP_DIR='XCP-NG'` grava em `/XCP-NG/` e cria a pasta no primeiro upload.
 
+`XEN_EXPORT_SCHEME` escolhe o transporte até o XAPI local: `http` (padrão,
+porta 80, sem TLS) ou `https` (porta 443, via stunnel). O `http` evita o
+custo de TLS nos curls do dom0. Para voltar ao TLS: `XEN_EXPORT_SCHEME='https'`.
+
 No modo interativo, o que faltar é perguntado na hora (senhas sem eco).
 
 ## Uso
