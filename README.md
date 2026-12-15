@@ -61,6 +61,21 @@ bash xen-bkp-menu.sh
 porta 80, sem TLS) ou `https` (porta 443, via stunnel). O `http` evita o
 custo de TLS nos curls do dom0. Para voltar ao TLS: `XEN_EXPORT_SCHEME='https'`.
 
+`XEN_EXPORT_MODE` escolhe como a VM é exportada:
+
+- `curl` (padrão): `curl` fala com o XAPI e o stream vai direto ao FTP.
+- `xe`: usa `xe vm-export ... filename=` (stdout) no lugar do `curl` do export.
+- `xe-file`: `xe vm-export` grava um `.xva` local em `XEN_TMP_DIR` (padrão
+  `/var/tmp`) e depois o arquivo é enviado ao FTP. Precisa de espaço livre
+  local suficiente e não serve para VMs grandes no dom0.
+
+```bash
+XEN_EXPORT_MODE='xe' bash exporta-vm-stream-silent.sh ...
+```
+
+No modo `xe`/`xe-file` a senha `XEN_PASS` não é usada: o `xe` usa a sessão
+local do dom0.
+
 No modo interativo, o que faltar é perguntado na hora (senhas sem eco).
 
 ## Uso

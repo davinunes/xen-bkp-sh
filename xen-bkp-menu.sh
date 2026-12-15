@@ -36,6 +36,8 @@ XEN_PASS="${XEN_PASS:-}"
 FTP_PORT="${FTP_PORT:-}"
 FTP_DIR="${FTP_DIR:-}"
 XEN_EXPORT_SCHEME="${XEN_EXPORT_SCHEME:-}"
+XEN_EXPORT_MODE="${XEN_EXPORT_MODE:-}"
+XEN_TMP_DIR="${XEN_TMP_DIR:-}"
 FTP_IP_FAMILY="${FTP_IP_FAMILY:-}"
 KEEP_SNAPSHOT_ON_FAILURE="${KEEP_SNAPSHOT_ON_FAILURE:-}"
 
@@ -74,8 +76,8 @@ Opções:
 
 Variáveis aceitas:
   FTP_IP FTP_PORT FTP_USER FTP_PASS XEN_PASS
-  FTP_DIR FTP_IP_FAMILY XEN_EXPORT_SCHEME KEEP_SNAPSHOT_ON_FAILURE
-  LOG_DIR BACKUP_SCRIPT
+  FTP_DIR FTP_IP_FAMILY XEN_EXPORT_SCHEME XEN_EXPORT_MODE XEN_TMP_DIR
+  KEEP_SNAPSHOT_ON_FAILURE LOG_DIR BACKUP_SCRIPT
 
 Exemplos:
   bash xen-bkp-menu.sh
@@ -459,6 +461,8 @@ prepare_env() {
     export FTP_IP_FAMILY
     export FTP_DIR
     if [ -n "${XEN_EXPORT_SCHEME:-}" ]; then export XEN_EXPORT_SCHEME; fi
+    if [ -n "${XEN_EXPORT_MODE:-}" ]; then export XEN_EXPORT_MODE; fi
+    if [ -n "${XEN_TMP_DIR:-}" ]; then export XEN_TMP_DIR; fi
     export KEEP_SNAPSHOT_ON_FAILURE
 
     if [ -n "${CURL_CONNECT_TIMEOUT:-}" ]; then export CURL_CONNECT_TIMEOUT; fi
@@ -562,6 +566,9 @@ backup_pending() {
     printf '\n%s\n' "$title"
     show_pending
     printf '\nDestino: %s\n' "$(ftp_base_display)"
+    if [ -n "${XEN_EXPORT_MODE:-}" ]; then
+        printf 'Export:  %s\n' "$XEN_EXPORT_MODE"
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf 'Modo: DRY-RUN (nada será enviado)\n'
     fi

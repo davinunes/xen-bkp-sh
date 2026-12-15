@@ -14,11 +14,19 @@ FTP_PASS='senha'
 # A pasta é criada automaticamente no primeiro upload.
 FTP_DIR='XCP-NG'
 
-# Senha do root local do XCP-ng (usada no acesso a https://localhost/export)
+# Senha do root local do XCP-ng (usada no modo curl; no modo xe é usada a
+# sessão local do dom0).
 XEN_PASS='senha_root'
 
-# Opcional: transporte até o XAPI local: 'http' (padrão, sem TLS) ou 'https'.
+# Transporte até o XAPI local: 'http' (padrão, sem TLS) ou 'https'.
 XEN_EXPORT_SCHEME='http'
+
+# Como exportar: 'curl' (padrão), 'xe' (xe vm-export para stdout) ou
+# 'xe-file' (xe vm-export para arquivo local e depois upload).
+XEN_EXPORT_MODE='curl'
+
+# Pasta do arquivo temporário no modo 'xe-file' (precisa de espaço livre).
+# XEN_TMP_DIR='/var/tmp'
 
 # Opcional: força IPv4 (4) ou IPv6 (6) no curl do FTP. Vazio = automático.
 FTP_IP_FAMILY='6'

@@ -13,6 +13,12 @@
 #   FTP_DIR=XCP-NG               subpasta no FTP (padrão: raiz)
 #   FTP_IP_FAMILY=4|6            força IPv4/IPv6 no curl do FTP
 #   XEN_EXPORT_SCHEME=http|https transporte até o XAPI local (padrão: http)
+#   XEN_EXPORT_MODE=curl|xe|xe-file
+#                                como exportar a VM (padrão: curl)
+#                                  curl    = curl -> XAPI e stream direto ao FTP
+#                                  xe      = xe vm-export (stdout) -> FTP
+#                                  xe-file = xe vm-export p/ arquivo local e depois FTP
+#   XEN_TMP_DIR=/var/tmp         pasta do arquivo local no modo xe-file
 #   LOG_DIR=/var/log/xen-backup  diretório dos logs
 #   CURL_CONNECT_TIMEOUT=30      timeout de conexão (segundos)
 #   CURL_STALL_TIME=300          aborta se ficar abaixo de CURL_STALL_SPEED por N s
@@ -84,6 +90,17 @@ case "$XEN_EXPORT_SCHEME" in
         ;;
 esac
 
+# Como exportar a VM: curl (stream direto), xe (stdout) ou xe-file (arquivo local).
+XEN_EXPORT_MODE="${XEN_EXPORT_MODE:-curl}"
+case "$XEN_EXPORT_MODE" in
+    curl|xe|xe-file) ;;
+    *)
+        echo "ERRO: XEN_EXPORT_MODE deve ser curl, xe ou xe-file." >&2
+        exit 1
+        ;;
+esac
+XEN_TMP_DIR="${XEN_TMP_DIR:-/var/tmp}"
+
 NOME_VM_SAFE=${NOME_VM//[^A-Za-z0-9._-]/_}
 [ -n "$NOME_VM_SAFE" ] || NOME_VM_SAFE="VM"
 
@@ -122,6 +139,7 @@ human_bytes() {
 # --------------------------- estado e limpeza -------------------------
 SNAP_UUID=""
 SIZE_FILE=""
+LOCAL_TEMP=""
 UPLOAD_STARTED=0
 UPLOAD_FINALIZED=0
 TRANSFER_START=0
@@ -164,6 +182,10 @@ cleanup() {
 
     if [ -n "${SIZE_FILE:-}" ]; then
         rm -f "$SIZE_FILE" 2>/dev/null || true
+    fi
+
+    if [ -n "${LOCAL_TEMP:-}" ]; then
+        rm -f "$LOCAL_TEMP" 2>/dev/null || true
     fi
 
     if [ -n "${SNAP_UUID:-}" ]; then
@@ -306,40 +328,97 @@ if ! xe snapshot-param-set uuid="$SNAP_UUID" is-a-template=false >/dev/null 2>&1
 fi
 
 # --------------------------- transferência ---------------------------
-if [ "$XEN_EXPORT_SCHEME" = "http" ]; then
-    XEN_EXPORT_URL="http://127.0.0.1/export?uuid=${SNAP_UUID}"
-else
-    XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
-fi
 log "[2/4] Transferindo dados (o terminal ficará parado)..."
-log "      XAPI:    $XEN_EXPORT_SCHEME (${XEN_EXPORT_URL%%/export*})"
-log "      Origem:  $XEN_EXPORT_URL"
+log "      Export:  $XEN_EXPORT_MODE"
+
+if [ "$XEN_EXPORT_MODE" = "curl" ]; then
+    if [ "$XEN_EXPORT_SCHEME" = "http" ]; then
+        XEN_EXPORT_URL="http://127.0.0.1/export?uuid=${SNAP_UUID}"
+    else
+        XEN_EXPORT_URL="https://localhost/export?uuid=${SNAP_UUID}"
+    fi
+    log "      XAPI:    $XEN_EXPORT_SCHEME (${XEN_EXPORT_URL%%/export*})"
+    log "      Origem:  $XEN_EXPORT_URL"
+fi
 log "      Destino: $FTP_URL_TEMP"
 
-UPLOAD_STARTED=1
+RC_XEN=0
+RC_FTP=1
 TRANSFER_START=$(date +%s)
 set +e
-curl "${XEN_CURL_OPTS[@]}" \
-     -u "${XEN_USER}:${XEN_PASS}" \
-     "$XEN_EXPORT_URL" \
-  | curl "${FTP_CURL_OPTS[@]}" \
-         $CURL_IP_OPT $FTP_GLOB_OPT \
-         --user "${FTP_USER}:${FTP_PASS}" \
-         -T - \
-         -w '%{size_upload}\n' \
-         "$FTP_URL_TEMP" > "$SIZE_FILE"
-PIPE_STATUS=("${PIPESTATUS[@]}")
+
+case "$XEN_EXPORT_MODE" in
+    curl)
+        UPLOAD_STARTED=1
+        curl "${XEN_CURL_OPTS[@]}" \
+             -u "${XEN_USER}:${XEN_PASS}" \
+             "$XEN_EXPORT_URL" \
+          | curl "${FTP_CURL_OPTS[@]}" \
+                 $CURL_IP_OPT $FTP_GLOB_OPT \
+                 --user "${FTP_USER}:${FTP_PASS}" \
+                 -T - \
+                 -w '%{size_upload}\n' \
+                 "$FTP_URL_TEMP" > "$SIZE_FILE"
+        PIPE_STATUS=("${PIPESTATUS[@]}")
+        RC_XEN=${PIPE_STATUS[0]:-1}
+        RC_FTP=${PIPE_STATUS[1]:-1}
+        ;;
+
+    xe)
+        UPLOAD_STARTED=1
+        xe vm-export uuid="$SNAP_UUID" filename= \
+          | curl "${FTP_CURL_OPTS[@]}" \
+                 $CURL_IP_OPT $FTP_GLOB_OPT \
+                 --user "${FTP_USER}:${FTP_PASS}" \
+                 -T - \
+                 -w '%{size_upload}\n' \
+                 "$FTP_URL_TEMP" > "$SIZE_FILE"
+        PIPE_STATUS=("${PIPESTATUS[@]}")
+        RC_XEN=${PIPE_STATUS[0]:-1}
+        RC_FTP=${PIPE_STATUS[1]:-1}
+        ;;
+
+    xe-file)
+        if ! mkdir -p "$XEN_TMP_DIR" 2>/dev/null; then
+            log "ERRO: não foi possível criar XEN_TMP_DIR: $XEN_TMP_DIR"
+            exit 1
+        fi
+        LOCAL_TEMP="${XEN_TMP_DIR%/}/${NOME_VM_SAFE}_${RUN_ID}.xva"
+        log "      Local:   $LOCAL_TEMP"
+        log "      Livre:   $(df -h "$XEN_TMP_DIR" 2>/dev/null | awk 'NR==2 {print $4}') em $XEN_TMP_DIR"
+        xe vm-export uuid="$SNAP_UUID" filename="$LOCAL_TEMP"
+        RC_XEN=$?
+        if [ "$RC_XEN" -eq 0 ]; then
+            UPLOAD_STARTED=1
+            curl "${FTP_CURL_OPTS[@]}" \
+                 $CURL_IP_OPT $FTP_GLOB_OPT \
+                 --user "${FTP_USER}:${FTP_PASS}" \
+                 -T "$LOCAL_TEMP" \
+                 -w '%{size_upload}\n' \
+                 "$FTP_URL_TEMP" > "$SIZE_FILE"
+            RC_FTP=$?
+        fi
+        ;;
+esac
+
 set -e
 TRANSFER_END=$(date +%s)
 
-RC_XEN=${PIPE_STATUS[0]:-1}
-RC_FTP=${PIPE_STATUS[1]:-1}
+if [ "$RC_XEN" -eq 0 ] && [ "$RC_FTP" -eq 0 ] && [ "$XEN_EXPORT_MODE" = "xe-file" ]; then
+    rm -f "$LOCAL_TEMP" 2>/dev/null || true
+    LOCAL_TEMP=""
+fi
 
 SIZE_SENT=$(tr -cd '0-9' < "$SIZE_FILE" 2>/dev/null || true)
 SIZE_SENT=${SIZE_SENT:-0}
 
-if [ "$RC_XEN" -ne 0 ] || [ "$RC_FTP" -ne 0 ]; then
-    log "ERRO: transferência falhou (export=$RC_XEN, ftp=$RC_FTP, bytes=$SIZE_SENT)."
+if [ "$RC_XEN" -ne 0 ]; then
+    log "ERRO: export falhou (modo=$XEN_EXPORT_MODE, rc=$RC_XEN, bytes=$SIZE_SENT)."
+    exit 1
+fi
+
+if [ "$RC_FTP" -ne 0 ]; then
+    log "ERRO: upload FTP falhou (rc=$RC_FTP, bytes=$SIZE_SENT)."
     exit 1
 fi
 
