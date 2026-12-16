@@ -40,6 +40,13 @@ XEN_EXPORT_MODE="${XEN_EXPORT_MODE:-}"
 XEN_TMP_DIR="${XEN_TMP_DIR:-}"
 FTP_IP_FAMILY="${FTP_IP_FAMILY:-}"
 KEEP_SNAPSHOT_ON_FAILURE="${KEEP_SNAPSHOT_ON_FAILURE:-}"
+XEN_REPO_DIR="${XEN_REPO_DIR:-}"
+FTP_CONNECT_WAIT="${FTP_CONNECT_WAIT:-}"
+UPLOAD_RETRY_WAIT="${UPLOAD_RETRY_WAIT:-}"
+FTP_RETRY_DELAY="${FTP_RETRY_DELAY:-}"
+FTP_RETRY_MAX_DELAY="${FTP_RETRY_MAX_DELAY:-}"
+KEEP_LOCAL_ON_FAILURE="${KEEP_LOCAL_ON_FAILURE:-}"
+CLEAN_REMOTE_PART_ON_FAILURE="${CLEAN_REMOTE_PART_ON_FAILURE:-}"
 
 VM_UUIDS=()
 VM_NAMES=()
@@ -48,9 +55,12 @@ VISIBLE=()
 SELECTED=()
 PENDING_NAMES=()
 PENDING_UUIDS=()
-PENDING_VIRTUAL=()
-PENDING_USED=()
+SIZE_UUIDS=()
+SIZE_VIRTUAL=()
+SIZE_USED=()
+SIZE_OK=0
 HAVE_DISK_SIZES=0
+BUDGET_GIB=0
 
 die() {
     printf 'ERRO: %s\n' "$*" >&2
@@ -71,6 +81,8 @@ Opções:
                          Formato: "nome|uuid" ou "uuid" por linha (# comentário).
   --cleanup-snapshots    Lista e remove snapshots SNAPSHOT_BKP_* órfãos.
   --sr-list              Mostra o espaço dos SRs.
+  --disk-report          Lista VMs com tamanho virtual/alocado dos discos.
+  --budget GIB           Com --disk-report, marca quais VMs cabem em GIB GiB.
   --config ARQUIVO       Carrega FTP_IP, FTP_USER, FTP_PASS, XEN_PASS, etc.
   --yes, -y              Não pede confirmação final.
   --stop-on-error        Para no primeiro erro (modo batch).
@@ -80,7 +92,9 @@ Opções:
 Variáveis aceitas:
   FTP_IP FTP_PORT FTP_USER FTP_PASS XEN_PASS
   FTP_DIR FTP_IP_FAMILY XEN_EXPORT_SCHEME XEN_EXPORT_MODE XEN_TMP_DIR
-  KEEP_SNAPSHOT_ON_FAILURE LOG_DIR BACKUP_SCRIPT
+  XEN_REPO_DIR KEEP_SNAPSHOT_ON_FAILURE KEEP_LOCAL_ON_FAILURE
+  FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY FTP_RETRY_MAX_DELAY
+  CLEAN_REMOTE_PART_ON_FAILURE LOG_DIR BACKUP_SCRIPT
 
 Exemplos:
   bash xen-bkp-menu.sh
@@ -115,6 +129,13 @@ parse_args() {
                 ;;
             --cleanup-snapshots) MODE="cleanup-snapshots" ;;
             --sr-list) MODE="sr-list" ;;
+            --disk-report) MODE="disk-report" ;;
+            --budget)
+                BUDGET_GIB="${2:-}"
+                [ -n "$BUDGET_GIB" ] || die "--budget exige um valor em GiB"
+                [[ "$BUDGET_GIB" =~ ^[0-9]+$ ]] || die "--budget deve ser inteiro (GiB)"
+                shift
+                ;;
             --config)
                 CONFIG_FILE="${2:-}"
                 [ -n "$CONFIG_FILE" ] || die "--config exige um arquivo"
@@ -467,6 +488,10 @@ prepare_env() {
     if [ -n "${XEN_EXPORT_MODE:-}" ]; then export XEN_EXPORT_MODE; fi
     if [ -n "${XEN_TMP_DIR:-}" ]; then export XEN_TMP_DIR; fi
     export KEEP_SNAPSHOT_ON_FAILURE
+    for _v in XEN_REPO_DIR KEEP_LOCAL_ON_FAILURE CLEAN_REMOTE_PART_ON_FAILURE \
+              FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY FTP_RETRY_MAX_DELAY; do
+        if [ -n "${!_v:-}" ]; then export "$_v"; fi
+    done
 
     if [ -n "${CURL_CONNECT_TIMEOUT:-}" ]; then export CURL_CONNECT_TIMEOUT; fi
     if [ -n "${CURL_STALL_TIME:-}" ]; then export CURL_STALL_TIME; fi
@@ -488,18 +513,18 @@ run_one() {
         "$name" "$uuid" "$FTP_IP" "$FTP_USER" "$FTP_PASS" "$XEN_PASS" "$FTP_PORT"
 }
 
-# Calcula tamanho virtual e alocado dos discos das VMs em PENDING_*.
-# Preenche PENDING_VIRTUAL/PENDING_USED (bytes) e HAVE_DISK_SIZES.
-pending_disk_sizes() {
-    local total=${#PENDING_UUIDS[@]}
+# Calcula tamanho virtual e alocado dos discos das VMs em SIZE_UUIDS.
+# Preenche SIZE_VIRTUAL/SIZE_USED (bytes) e SIZE_OK.
+compute_disk_sizes() {
+    local total=${#SIZE_UUIDS[@]}
     local i
 
-    PENDING_VIRTUAL=()
-    PENDING_USED=()
-    HAVE_DISK_SIZES=0
+    SIZE_VIRTUAL=()
+    SIZE_USED=()
+    SIZE_OK=0
     for ((i = 0; i < total; i++)); do
-        PENDING_VIRTUAL[i]=0
-        PENDING_USED[i]=0
+        SIZE_VIRTUAL[i]=0
+        SIZE_USED[i]=0
     done
 
     [ "$total" -gt 0 ] || return 0
@@ -515,7 +540,7 @@ pending_disk_sizes() {
         [ "$vtype" = "Disk" ] || continue
         [ "$vempty" = "false" ] || continue
         for ((i = 0; i < total; i++)); do
-            if [ "${PENDING_UUIDS[$i]}" = "$vmuuid" ]; then
+            if [ "${SIZE_UUIDS[$i]}" = "$vmuuid" ]; then
                 vdi_index["$vdiuuid"]=$i
                 break
             fi
@@ -532,12 +557,18 @@ pending_disk_sizes() {
         [ -n "$vuuid" ] || continue
         [ -n "${vdi_index[$vuuid]:-}" ] || continue
         idx=${vdi_index[$vuuid]}
-        PENDING_VIRTUAL[$idx]=$(( ${PENDING_VIRTUAL[$idx]:-0} + ${vsize:-0} ))
-        PENDING_USED[$idx]=$(( ${PENDING_USED[$idx]:-0} + ${puse:-0} ))
+        SIZE_VIRTUAL[$idx]=$(( ${SIZE_VIRTUAL[$idx]:-0} + ${vsize:-0} ))
+        SIZE_USED[$idx]=$(( ${SIZE_USED[$idx]:-0} + ${puse:-0} ))
     done <<< "${vdi_rows:-}"
 
-    HAVE_DISK_SIZES=1
+    SIZE_OK=1
     return 0
+}
+
+pending_disk_sizes() {
+    SIZE_UUIDS=(${PENDING_UUIDS[@]+"${PENDING_UUIDS[@]}"})
+    compute_disk_sizes
+    HAVE_DISK_SIZES=$SIZE_OK
 }
 
 show_pending() {
@@ -548,10 +579,10 @@ show_pending() {
         extra=""
         if [ "${HAVE_DISK_SIZES:-0}" -eq 1 ]; then
             extra=$(printf '  %s virt / %s aloc' \
-                "$(format_gib "${PENDING_VIRTUAL[$i]:-0}")" \
-                "$(format_gib "${PENDING_USED[$i]:-0}")")
-            tv=$((tv + ${PENDING_VIRTUAL[$i]:-0}))
-            tu=$((tu + ${PENDING_USED[$i]:-0}))
+                "$(format_gib "${SIZE_VIRTUAL[$i]:-0}")" \
+                "$(format_gib "${SIZE_USED[$i]:-0}")")
+            tv=$((tv + ${SIZE_VIRTUAL[$i]:-0}))
+            tu=$((tu + ${SIZE_USED[$i]:-0}))
         fi
         printf '  %2d. %-39s %s%s\n' \
             "$((i + 1))" "${PENDING_NAMES[$i]}" "${PENDING_UUIDS[$i]}" "$extra"
@@ -884,6 +915,65 @@ sr_list() {
     done <<< "${rows:-}"
 }
 
+# --------------------------- tamanhos dos discos ----------------------
+
+disk_report() {
+    require_xe
+    load_vms
+
+    if [ "${#VM_UUIDS[@]}" -eq 0 ]; then
+        printf 'Nenhuma VM elegível encontrada.\n'
+        return 0
+    fi
+
+    SIZE_UUIDS=(${VM_UUIDS[@]+"${VM_UUIDS[@]}"})
+    compute_disk_sizes
+
+    if [ "$SIZE_OK" -ne 1 ]; then
+        printf 'AVISO: não foi possível ler os tamanhos via xe.\n' >&2
+    fi
+
+    local i name uuid v u fits
+    printf '%-39s  %10s  %10s' 'NOME' 'VIRTUAL' 'ALOCADO'
+    if [ "$BUDGET_GIB" -gt 0 ]; then
+        printf '  %-5s' 'CABE'
+    fi
+    printf '  %s\n' 'UUID'
+
+    local total_v=0 total_u=0
+    for ((i = 0; i < ${#VM_UUIDS[@]}; i++)); do
+        name=${VM_NAMES[$i]}
+        uuid=${VM_UUIDS[$i]}
+        v=${SIZE_VIRTUAL[$i]:-0}
+        u=${SIZE_USED[$i]:-0}
+        total_v=$((total_v + v))
+        total_u=$((total_u + u))
+
+        printf '%-39.39s  %10s  %10s' "$name" \
+            "$(format_gib "$v")" "$(format_gib "$u")"
+        if [ "$BUDGET_GIB" -gt 0 ]; then
+            if [ "$u" -le $((BUDGET_GIB * 1024 * 1024 * 1024)) ]; then
+                fits='sim'
+            else
+                fits='NAO'
+            fi
+            printf '  %-5s' "$fits"
+        fi
+        printf '  %s\n' "$uuid"
+    done
+
+    printf '%-39s  %10s  %10s' 'TOTAL' \
+        "$(format_gib "$total_v")" "$(format_gib "$total_u")"
+    if [ "$BUDGET_GIB" -gt 0 ]; then
+        printf '  %-5s' ''
+    fi
+    printf '\n'
+
+    if [ "$BUDGET_GIB" -gt 0 ]; then
+        printf 'Obs.: o staging precisa caber o maior XVA, não a soma (backups são sequenciais).\n'
+    fi
+}
+
 # ------------------------------- main ---------------------------------
 
 main() {
@@ -898,6 +988,9 @@ main() {
             ;;
         sr-list)
             sr_list
+            ;;
+        disk-report)
+            disk_report
             ;;
         cleanup-snapshots)
             cleanup_snapshots

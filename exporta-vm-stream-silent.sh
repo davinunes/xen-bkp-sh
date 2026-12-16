@@ -19,10 +19,17 @@
 #                                  xe      = xe vm-export (stdout) -> FTP
 #                                  xe-file = xe vm-export p/ arquivo local e depois FTP
 #   XEN_TMP_DIR=/var/tmp         pasta do arquivo local no modo xe-file
+#   XEN_REPO_DIR=/mnt/xva-repo   se definido, move o .xva local p/ cá após upload OK
+#   KEEP_SNAPSHOT_ON_FAILURE=1   mantém o snapshot se a transferência falhar
+#   KEEP_LOCAL_ON_FAILURE=1      mantém o .xva local se o upload falhar (padrão: 1)
 #   LOG_DIR=/var/log/xen-backup  diretório dos logs
 #   CURL_CONNECT_TIMEOUT=30      timeout de conexão (segundos)
 #   CURL_STALL_TIME=300          aborta se ficar abaixo de CURL_STALL_SPEED por N s
 #   CURL_STALL_SPEED=1024        limite de velocidade para detectar travamento (B/s)
+#   FTP_CONNECT_WAIT=600         espera o FTP voltar antes do snapshot (0 = infinito)
+#   UPLOAD_RETRY_WAIT=0          espera o FTP voltar entre tentativas de upload (0 = infinito)
+#   FTP_RETRY_DELAY=15           espera inicial entre tentativas (dobra até o máximo)
+#   FTP_RETRY_MAX_DELAY=120      espera máxima entre tentativas de conexão
 #
 # Requer: bash, curl e xe (executar no dom0 do XCP-ng/XenServer).
 #
@@ -140,6 +147,7 @@ human_bytes() {
 SNAP_UUID=""
 SIZE_FILE=""
 LOCAL_TEMP=""
+LOCAL_READY=0
 UPLOAD_STARTED=0
 UPLOAD_FINALIZED=0
 TRANSFER_START=0
@@ -185,7 +193,19 @@ cleanup() {
     fi
 
     if [ -n "${LOCAL_TEMP:-}" ]; then
-        rm -f "$LOCAL_TEMP" 2>/dev/null || true
+        if [ "${LOCAL_READY:-0}" -ne 1 ]; then
+            # Export incompleto/falho: não deixar arquivo parcial ocupando disco.
+            rm -f "$LOCAL_TEMP" 2>/dev/null || true
+        else
+            case "${KEEP_LOCAL_ON_FAILURE:-1}" in
+                0|false|no)
+                    rm -f "$LOCAL_TEMP" 2>/dev/null || true
+                    ;;
+                *)
+                    log "AVISO: arquivo local mantido para retry: $LOCAL_TEMP"
+                    ;;
+            esac
+        fi
     fi
 
     if [ -n "${SNAP_UUID:-}" ]; then
@@ -205,7 +225,14 @@ cleanup() {
     fi
 
     if [ "${UPLOAD_FINALIZED:-0}" -ne 1 ] && [ "${UPLOAD_STARTED:-0}" -eq 1 ]; then
-        delete_remote_temp || true
+        case "${CLEAN_REMOTE_PART_ON_FAILURE:-0}" in
+            1|true|yes)
+                delete_remote_temp || true
+                ;;
+            *)
+                log "AVISO: parcial remoto mantido para retry: ${ARQUIVO_TEMP}"
+                ;;
+        esac
     fi
 
     exit "$rc"
@@ -270,6 +297,7 @@ else
 fi
 
 FTP_BASE_URL="ftp://${FTP_HOSTPORT}/"
+FTP_PROBE_URL="${FTP_BASE_URL}"
 FTP_REMOTE_DIR=""
 if [ -n "$FTP_DIR" ]; then
     FTP_BASE_URL="${FTP_BASE_URL}${FTP_DIR}/"
@@ -303,6 +331,179 @@ FTP_CURL_OPTS=(
     --speed-time "$CURL_STALL_TIME" --speed-limit "$CURL_STALL_SPEED"
     --keepalive-time 60 --ftp-pasv --ftp-create-dirs
 )
+
+# ---------------------- conectividade e retry -------------------------
+FTP_CONNECT_WAIT="${FTP_CONNECT_WAIT:-600}"
+UPLOAD_RETRY_WAIT="${UPLOAD_RETRY_WAIT:-0}"
+FTP_RETRY_DELAY="${FTP_RETRY_DELAY:-15}"
+FTP_RETRY_MAX_DELAY="${FTP_RETRY_MAX_DELAY:-120}"
+FTP_PROBE_TIMEOUT="${FTP_PROBE_TIMEOUT:-60}"
+PROBE_RC=0
+UPLOAD_ATTEMPTS=0
+
+for _num_var in FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY \
+                FTP_RETRY_MAX_DELAY FTP_PROBE_TIMEOUT CURL_CONNECT_TIMEOUT \
+                CURL_STALL_TIME CURL_STALL_SPEED; do
+    _num_val=${!_num_var}
+    if ! [[ "$_num_val" =~ ^[0-9]+$ ]]; then
+        log "ERRO: $_num_var deve ser um inteiro >= 0 (valor: '$_num_val')."
+        exit 1
+    fi
+done
+if [ "$FTP_RETRY_MAX_DELAY" -lt "$FTP_RETRY_DELAY" ]; then
+    FTP_RETRY_MAX_DELAY=$FTP_RETRY_DELAY
+fi
+
+# Testa conectividade real com o FTP (login + listagem do diretório base).
+# É mais confiável que ping: valida rota, serviço e credenciais.
+ftp_probe() {
+    PROBE_RC=0
+    curl -sS -o /dev/null --list-only \
+         --connect-timeout "$CURL_CONNECT_TIMEOUT" \
+         --max-time "$FTP_PROBE_TIMEOUT" \
+         $CURL_IP_OPT $FTP_GLOB_OPT \
+         --user "${FTP_USER}:${FTP_PASS}" \
+         "$FTP_PROBE_URL" >/dev/null 2>&1 || PROBE_RC=$?
+    return "$PROBE_RC"
+}
+
+# Aguarda o FTP ficar acessível. limit=0 espera indefinidamente.
+ftp_wait_ready() {
+    local limit=${1:-0}
+    local delay=$FTP_RETRY_DELAY
+    local max_delay=$FTP_RETRY_MAX_DELAY
+    local started now waited hinted=0 rc
+    started=$(date +%s)
+
+    while :; do
+        if ftp_probe; then
+            return 0
+        fi
+        rc=$PROBE_RC
+
+        case "$rc" in
+            3)
+                log "ERRO: URL do FTP inválida (curl rc=3)."
+                return 1
+                ;;
+            67)
+                log "ERRO: autenticação FTP rejeitada (curl rc=67). Verifique FTP_USER/FTP_PASS."
+                return 1
+                ;;
+        esac
+
+        now=$(date +%s)
+        waited=$((now - started))
+        if [ "$limit" -gt 0 ] && [ "$waited" -ge "$limit" ]; then
+            log "ERRO: FTP inacessível após ${waited}s (curl rc=$rc)."
+            return 1
+        fi
+
+        log "AVISO: FTP inacessível (curl rc=$rc, aguardando há ${waited}s); nova tentativa em ${delay}s..."
+        if [ "$hinted" -eq 0 ]; then
+            log "       Dica: no dom0 verifique 'ip -6 route', 'ip -6 neigh' e 'ping $FTP_IP'."
+            hinted=1
+        fi
+        sleep "$delay"
+        delay=$((delay * 2))
+        [ "$delay" -le "$max_delay" ] || delay=$max_delay
+    done
+}
+
+ftp_size() {
+    local url=$1
+    curl -sS $CURL_IP_OPT $FTP_GLOB_OPT --head \
+         --connect-timeout "$CURL_CONNECT_TIMEOUT" --max-time "$FTP_PROBE_TIMEOUT" \
+         --user "${FTP_USER}:${FTP_PASS}" \
+         "$url" 2>/dev/null \
+      | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); print $2; exit }' \
+      | tr -cd '0-9'
+}
+
+# Envia arquivo local com retry e retomada (modo xe-file).
+# Mantém o .part remoto entre tentativas e usa REST (-C -) quando possível.
+upload_file_with_retry() {
+    local local_file=$1
+    local file_size remote_size rc partial attempt=0
+
+    file_size=$(wc -c < "$local_file" | tr -d ' ')
+
+    while :; do
+        attempt=$((attempt + 1))
+        UPLOAD_ATTEMPTS=$attempt
+
+        if ! ftp_wait_ready "$UPLOAD_RETRY_WAIT"; then
+            return 1
+        fi
+
+        remote_size=$(ftp_size "$FTP_URL_TEMP" || true)
+        remote_size=${remote_size:-0}
+
+        if [ "$remote_size" -eq "$file_size" ] && [ "$file_size" -gt 0 ]; then
+            log "Upload já completo no destino (${file_size} bytes); pulando envio."
+            return 0
+        fi
+
+        if [ "$remote_size" -gt "$file_size" ]; then
+            log "AVISO: parcial remoto (${remote_size}) maior que o local (${file_size}); reiniciando."
+            delete_remote_temp || true
+            remote_size=0
+        fi
+
+        rc=0
+        if [ "$remote_size" -gt 0 ]; then
+            log "Upload: tentativa $attempt retomando de ${remote_size}/${file_size} bytes..."
+            curl "${FTP_CURL_OPTS[@]}" \
+                 $CURL_IP_OPT $FTP_GLOB_OPT \
+                 --user "${FTP_USER}:${FTP_PASS}" \
+                 -C - \
+                 -T "$local_file" \
+                 -w '%{size_upload}\n' \
+                 "$FTP_URL_TEMP" > "$SIZE_FILE" || rc=$?
+        else
+            log "Upload: tentativa $attempt enviando ${file_size} bytes..."
+            curl "${FTP_CURL_OPTS[@]}" \
+                 $CURL_IP_OPT $FTP_GLOB_OPT \
+                 --user "${FTP_USER}:${FTP_PASS}" \
+                 -T "$local_file" \
+                 -w '%{size_upload}\n' \
+                 "$FTP_URL_TEMP" > "$SIZE_FILE" || rc=$?
+        fi
+
+        if [ "$rc" -eq 0 ]; then
+            local remote_check
+            remote_check=$(ftp_size "$FTP_URL_TEMP" || true)
+            if [ -z "$remote_check" ] || [ "$remote_check" -eq "$file_size" ]; then
+                return 0
+            fi
+            log "AVISO: tamanho remoto ($remote_check) difere do local ($file_size); tentando novamente."
+        fi
+
+        partial=$(tr -cd '0-9' < "$SIZE_FILE" 2>/dev/null || true)
+        log "AVISO: upload interrompido (curl rc=$rc, enviado nesta tentativa=${partial:-0} bytes)."
+
+        case "$rc" in
+            3|9|67)
+                log "ERRO: erro permanente no FTP (curl rc=$rc); abortando upload."
+                return 1
+                ;;
+            31|33|25)
+                log "AVISO: servidor pode não suportar retomada (curl rc=$rc); reiniciando do zero."
+                delete_remote_temp || true
+                ;;
+        esac
+
+        sleep "$FTP_RETRY_DELAY"
+    done
+}
+
+# --------------------- conectividade antes do snapshot ----------------
+log "Verificando conectividade com o FTP (${FTP_HOSTPORT})..."
+if ! ftp_wait_ready "$FTP_CONNECT_WAIT"; then
+    log "ERRO: FTP inacessível; backup não iniciado (nenhum snapshot criado)."
+    exit 1
+fi
+log "FTP acessível."
 
 # --------------------------- snapshot --------------------------------
 SNAP_NAME="SNAPSHOT_BKP_${NOME_VM_SAFE}_${RUN_ID}"
@@ -386,28 +587,32 @@ case "$XEN_EXPORT_MODE" in
         LOCAL_TEMP="${XEN_TMP_DIR%/}/${NOME_VM_SAFE}_${RUN_ID}.xva"
         log "      Local:   $LOCAL_TEMP"
         log "      Livre:   $(df -h "$XEN_TMP_DIR" 2>/dev/null | awk 'NR==2 {print $4}') em $XEN_TMP_DIR"
+        export_start=$(date +%s)
         xe vm-export uuid="$SNAP_UUID" filename="$LOCAL_TEMP"
         RC_XEN=$?
         if [ "$RC_XEN" -eq 0 ]; then
+            export_end=$(date +%s)
+            LOCAL_SIZE=$(wc -c < "$LOCAL_TEMP" 2>/dev/null | tr -d ' ' || echo 0)
+            LOCAL_SIZE=${LOCAL_SIZE:-0}
+            LOCAL_READY=1
+            log "Export local concluído: $(human_bytes "$LOCAL_SIZE") em $(format_duration $((export_end - export_start)))"
+
+            # Export já está em disco; o snapshot não é mais necessário.
+            remove_snapshot || true
+
             UPLOAD_STARTED=1
-            curl "${FTP_CURL_OPTS[@]}" \
-                 $CURL_IP_OPT $FTP_GLOB_OPT \
-                 --user "${FTP_USER}:${FTP_PASS}" \
-                 -T "$LOCAL_TEMP" \
-                 -w '%{size_upload}\n' \
-                 "$FTP_URL_TEMP" > "$SIZE_FILE"
-            RC_FTP=$?
+            if upload_file_with_retry "$LOCAL_TEMP"; then
+                RC_FTP=0
+                printf '%s\n' "$LOCAL_SIZE" > "$SIZE_FILE"
+            else
+                RC_FTP=1
+            fi
         fi
         ;;
 esac
 
 set -e
 TRANSFER_END=$(date +%s)
-
-if [ "$RC_XEN" -eq 0 ] && [ "$RC_FTP" -eq 0 ] && [ "$XEN_EXPORT_MODE" = "xe-file" ]; then
-    rm -f "$LOCAL_TEMP" 2>/dev/null || true
-    LOCAL_TEMP=""
-fi
 
 SIZE_SENT=$(tr -cd '0-9' < "$SIZE_FILE" 2>/dev/null || true)
 SIZE_SENT=${SIZE_SENT:-0}
@@ -428,15 +633,6 @@ if [ "$SIZE_SENT" -le 0 ]; then
 fi
 
 # --------------------------- verificação -----------------------------
-ftp_size() {
-    local url=$1
-    curl -sS $CURL_IP_OPT $FTP_GLOB_OPT --head \
-         --user "${FTP_USER}:${FTP_PASS}" \
-         "$url" 2>/dev/null \
-      | awk 'tolower($1) == "content-length:" { gsub("\r", "", $2); print $2; exit }' \
-      | tr -cd '0-9'
-}
-
 log "[3/4] Verificando tamanho no destino..."
 
 REMOTE_TEMP=$(ftp_size "$FTP_URL_TEMP" || true)
@@ -493,6 +689,26 @@ if [ -z "$REMOTE_FINAL" ]; then
     log "AVISO: não foi possível confirmar o tamanho final (SIZE indisponível)."
 fi
 
+# ---------------------- destino do arquivo local ----------------------
+if [ -n "${LOCAL_TEMP:-}" ]; then
+    if [ -n "${XEN_REPO_DIR:-}" ]; then
+        if mkdir -p "$XEN_REPO_DIR" 2>/dev/null; then
+            REPO_DEST="${XEN_REPO_DIR%/}/${ARQUIVO_FINAL}"
+            if mv -f "$LOCAL_TEMP" "$REPO_DEST" 2>/dev/null; then
+                log "Arquivo local movido para o repositório: $REPO_DEST"
+                LOCAL_TEMP=""
+            else
+                log "AVISO: falha ao mover arquivo local para $REPO_DEST; mantido em $LOCAL_TEMP"
+            fi
+        else
+            log "AVISO: não foi possível criar XEN_REPO_DIR: $XEN_REPO_DIR; arquivo mantido em $LOCAL_TEMP"
+        fi
+    else
+        rm -f "$LOCAL_TEMP" 2>/dev/null || true
+        LOCAL_TEMP=""
+    fi
+fi
+
 # --------------------------- relatório -------------------------------
 END_EPOCH=$(date +%s)
 ELAPSED=$((END_EPOCH - START_EPOCH))
@@ -514,6 +730,9 @@ log "Arquivo: $ARQUIVO_FINAL"
 log "Bytes:   $SIZE_SENT ($(human_bytes "$SIZE_SENT"))"
 log "Tempo:   $(format_duration "$ELAPSED") total, $(format_duration "$TRANSFER_ELAPSED") de envio"
 log "Média:   $SPEED"
+if [ "${UPLOAD_ATTEMPTS:-0}" -gt 1 ]; then
+    log "Upload:  concluído após $UPLOAD_ATTEMPTS tentativas"
+fi
 log "Log:     $LOG_FILE"
 if [ -n "${SNAP_UUID:-}" ]; then
     log "AVISO: o snapshot $SNAP_UUID ainda existe no host; remova manualmente."

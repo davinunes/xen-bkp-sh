@@ -28,11 +28,32 @@ XEN_EXPORT_MODE='curl'
 # Pasta do arquivo temporário no modo 'xe-file' (precisa de espaço livre).
 # XEN_TMP_DIR='/var/tmp'
 
+# Opcional: repositório local. Se definido, após o upload OK o .xva é movido
+# para cá em vez de ser apagado (funciona no modo xe-file).
+# XEN_REPO_DIR='/mnt/xva-repo'
+
 # Opcional: força IPv4 (4) ou IPv6 (6) no curl do FTP. Vazio = automático.
 FTP_IP_FAMILY='6'
 
 # Opcional: mantém o snapshot se a transferência falhar (1) para permitir retry.
 KEEP_SNAPSHOT_ON_FAILURE='0'
+
+# Opcional: espera o FTP responder antes de criar o snapshot (segundos;
+# 0 = espera indefinidamente). O teste é login+listagem FTP real, não ping.
+FTP_CONNECT_WAIT='600'
+
+# Opcional: no upload do modo xe-file, espera o FTP voltar entre tentativas
+# (segundos; 0 = indefinidamente) e retoma o .part com REST quando possível.
+UPLOAD_RETRY_WAIT='0'
+
+# Opcional: intervalo inicial/máximo entre tentativas (segundos).
+FTP_RETRY_DELAY='15'
+FTP_RETRY_MAX_DELAY='120'
+
+# Opcional: em falha de upload, mantém o .xva local (1, padrão) e/ou o .part
+# remoto (0 = mantém o parcial para retomar; 1 = apaga do destino).
+KEEP_LOCAL_ON_FAILURE='1'
+CLEAN_REMOTE_PART_ON_FAILURE='0'
 
 # Opcional: diretório dos logs.
 LOG_DIR='/var/log/xen-backup'

@@ -67,7 +67,25 @@ custo de TLS nos curls do dom0. Para voltar ao TLS: `XEN_EXPORT_SCHEME='https'`.
 - `xe`: usa `xe vm-export ... filename=` (stdout) no lugar do `curl` do export.
 - `xe-file`: `xe vm-export` grava um `.xva` local em `XEN_TMP_DIR` (padrão
   `/var/tmp`) e depois o arquivo é enviado ao FTP. Precisa de espaço livre
-  local suficiente e não serve para VMs grandes no dom0.
+  local suficiente e não serve para VMs grandes no dom0. Se `XEN_REPO_DIR`
+  estiver definido (ex.: `/mnt/xva-repo`), o `.xva` é movido para lá depois do
+  upload confirmado em vez de ser apagado.
+
+Confiabilidade de rede no `exporta-vm-stream-silent.sh`:
+
+- Antes de criar o snapshot, faz um teste real de FTP (login + listagem, não
+  só ping) e espera o FTP voltar por até `FTP_CONNECT_WAIT` segundos
+  (padrão 600; `0` = infinito). Se falhar, sai sem criar snapshot.
+- No modo `xe-file`, o snapshot é removido logo após o export local, e o
+  upload é repetido com backoff (`FTP_RETRY_DELAY`/`FTP_RETRY_MAX_DELAY`)
+  até `UPLOAD_RETRY_WAIT` segundos (padrão `0` = infinito), retomando o
+  `.part` remoto com `curl -C -` quando o servidor suporta REST. Se o
+  servidor não suportar retomada, reinicia o envio do zero.
+- Em falha, o `.xva` local é mantido (`KEEP_LOCAL_ON_FAILURE=1`, padrão) e o
+  `.part` remoto também (`CLEAN_REMOTE_PART_ON_FAILURE=0`, padrão) para
+  permitir retomar. Ajuste esses valores se quiser limpar automaticamente.
+- `curl rc=3/9/67` (URL inválida ou falha de login/permissão) é tratado como
+  erro permanente e não fica em loop.
 
 ```bash
 XEN_EXPORT_MODE='xe' bash exporta-vm-stream-silent.sh ...
@@ -84,6 +102,8 @@ No modo interativo, o que faltar é perguntado na hora (senhas sem eco).
 bash xen-bkp-menu.sh                 # menu interativo
 bash xen-bkp-menu.sh --list          # só lista as VMs elegíveis
 bash xen-bkp-menu.sh --sr-list       # espaço dos SRs
+bash xen-bkp-menu.sh --disk-report   # tamanho dos discos por VM
+bash xen-bkp-menu.sh --disk-report --budget 900   # o que cabe em 900 GiB
 bash xen-bkp-menu.sh --cleanup-snapshots
 
 # Batch (cron)
@@ -121,6 +141,9 @@ bbbbbbbb-1111-2222-3333-444444444444
 - Antes de confirmar, o resumo mostra o tamanho **virtual** e **alocado** dos
   discos de cada VM e o total; o "XVA previsto" usa a soma dos blocos alocados
   (pode variar conforme snapshots e overhead do formato).
+- `--disk-report --budget GIB` lista todas as VMs com `sim`/`NAO` para o
+  espaço de staging. O que importa é o maior XVA, não a soma: os backups são
+  sequenciais e o arquivo local é apagado após cada upload.
 - `FTP_DIR` também funciona ao chamar o `exporta-vm-stream-silent.sh` direto:
   `FTP_DIR='XCP-NG' bash exporta-vm-stream-silent.sh ...`
 - `--stop-on-error` para no primeiro erro; sem ele, o batch continua e retorna
