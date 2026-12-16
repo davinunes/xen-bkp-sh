@@ -20,6 +20,7 @@ umask 077
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 BACKUP_SCRIPT="${BACKUP_SCRIPT:-$SCRIPT_DIR/exporta-vm-stream-silent.sh}"
+UPLOAD_SCRIPT="${UPLOAD_SCRIPT:-$SCRIPT_DIR/envia-staging.sh}"
 LOG_DIR="${LOG_DIR:-/var/log/xen-backup}"
 
 MODE="menu"
@@ -38,6 +39,8 @@ FTP_DIR="${FTP_DIR:-}"
 XEN_EXPORT_SCHEME="${XEN_EXPORT_SCHEME:-}"
 XEN_EXPORT_MODE="${XEN_EXPORT_MODE:-}"
 XEN_TMP_DIR="${XEN_TMP_DIR:-}"
+XEN_UPLOAD_AFTER_EXPORT="${XEN_UPLOAD_AFTER_EXPORT:-0}"
+STAGING_DIR="${STAGING_DIR:-}"
 FTP_IP_FAMILY="${FTP_IP_FAMILY:-}"
 KEEP_SNAPSHOT_ON_FAILURE="${KEEP_SNAPSHOT_ON_FAILURE:-}"
 XEN_REPO_DIR="${XEN_REPO_DIR:-}"
@@ -80,6 +83,7 @@ Opções:
   --plan ARQUIVO         Faz backup das VMs do plano.
                          Formato: "nome|uuid" ou "uuid" por linha (# comentário).
   --cleanup-snapshots    Lista e remove snapshots SNAPSHOT_BKP_* órfãos.
+  --upload-staging       Envia ao FTP os XVA prontos no staging.
   --sr-list              Mostra o espaço dos SRs.
   --disk-report          Lista VMs com tamanho virtual/alocado dos discos.
   --budget GIB           Com --disk-report, marca quais VMs cabem em GIB GiB.
@@ -92,9 +96,10 @@ Opções:
 Variáveis aceitas:
   FTP_IP FTP_PORT FTP_USER FTP_PASS XEN_PASS
   FTP_DIR FTP_IP_FAMILY XEN_EXPORT_SCHEME XEN_EXPORT_MODE XEN_TMP_DIR
-  XEN_REPO_DIR KEEP_SNAPSHOT_ON_FAILURE KEEP_LOCAL_ON_FAILURE
+  XEN_UPLOAD_AFTER_EXPORT XEN_REPO_DIR KEEP_SNAPSHOT_ON_FAILURE KEEP_LOCAL_ON_FAILURE
   FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY FTP_RETRY_MAX_DELAY
-  CLEAN_REMOTE_PART_ON_FAILURE LOG_DIR BACKUP_SCRIPT
+  CLEAN_REMOTE_PART_ON_FAILURE STAGING_DIR STAGING_MIN_AGE STAGING_SYNC
+  LOG_DIR BACKUP_SCRIPT UPLOAD_SCRIPT
 
 Exemplos:
   bash xen-bkp-menu.sh
@@ -102,6 +107,7 @@ Exemplos:
   bash xen-bkp-menu.sh --config /root/xen-bkp.conf --backup-all --yes
   bash xen-bkp-menu.sh --config /root/xen-bkp.conf \
        --plan /root/plano.txt --yes
+  bash xen-bkp-menu.sh --config /root/xen-bkp.conf --upload-staging --yes
 
 O arquivo de configuração deve ter permissão 600:
   chmod 600 /root/xen-bkp.conf
@@ -128,6 +134,7 @@ parse_args() {
                 shift
                 ;;
             --cleanup-snapshots) MODE="cleanup-snapshots" ;;
+            --upload-staging) MODE="upload-staging" ;;
             --sr-list) MODE="sr-list" ;;
             --disk-report) MODE="disk-report" ;;
             --budget)
@@ -480,23 +487,41 @@ ensure_config() {
 prepare_env() {
     [ -f "$BACKUP_SCRIPT" ] || die "script de backup não encontrado: $BACKUP_SCRIPT"
 
+    case "${XEN_UPLOAD_AFTER_EXPORT:-0}" in
+        0|1) ;;
+        *) die "XEN_UPLOAD_AFTER_EXPORT deve ser 0 ou 1." ;;
+    esac
+
+    if [ "$XEN_UPLOAD_AFTER_EXPORT" = "0" ]; then
+        if [ -n "${XEN_EXPORT_MODE:-}" ] && [ "$XEN_EXPORT_MODE" != "xe-file" ]; then
+            printf 'AVISO: export só para staging exige xe-file; usando xe-file (era %s).\n' \
+                "$XEN_EXPORT_MODE" >&2
+        fi
+        XEN_EXPORT_MODE="xe-file"
+        XEN_TMP_DIR="${XEN_TMP_DIR:-${STAGING_DIR:-/mnt/xva-staging}}"
+        STAGING_DIR="${STAGING_DIR:-$XEN_TMP_DIR}"
+    fi
+
     LOG_DIR=${LOG_DIR:-/var/log/xen-backup}
     export LOG_DIR
     export FTP_IP_FAMILY
     export FTP_DIR
+    export FTP_IP FTP_PORT FTP_USER FTP_PASS
+    export XEN_UPLOAD_AFTER_EXPORT
     if [ -n "${XEN_EXPORT_SCHEME:-}" ]; then export XEN_EXPORT_SCHEME; fi
-    if [ -n "${XEN_EXPORT_MODE:-}" ]; then export XEN_EXPORT_MODE; fi
-    if [ -n "${XEN_TMP_DIR:-}" ]; then export XEN_TMP_DIR; fi
+    export XEN_EXPORT_MODE
+    export XEN_TMP_DIR
+    if [ -n "${STAGING_DIR:-}" ]; then export STAGING_DIR; fi
     export KEEP_SNAPSHOT_ON_FAILURE
     for _v in XEN_REPO_DIR KEEP_LOCAL_ON_FAILURE CLEAN_REMOTE_PART_ON_FAILURE \
-              FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY FTP_RETRY_MAX_DELAY; do
+              FTP_CONNECT_WAIT UPLOAD_RETRY_WAIT FTP_RETRY_DELAY FTP_RETRY_MAX_DELAY \
+              STAGING_MIN_AGE STAGING_SYNC; do
         if [ -n "${!_v:-}" ]; then export "$_v"; fi
     done
 
     if [ -n "${CURL_CONNECT_TIMEOUT:-}" ]; then export CURL_CONNECT_TIMEOUT; fi
     if [ -n "${CURL_STALL_TIME:-}" ]; then export CURL_STALL_TIME; fi
     if [ -n "${CURL_STALL_SPEED:-}" ]; then export CURL_STALL_SPEED; fi
-    if [ -n "${FTP_IP:-}" ]; then export FTP_IP; fi
 }
 
 run_one() {
@@ -655,6 +680,33 @@ run_batch() {
     [ "$fail" -eq 0 ]
 }
 
+run_staging_upload() {
+    local send_all=${1:-0}
+
+    [ -f "$UPLOAD_SCRIPT" ] || {
+        printf 'ERRO: script de envio não encontrado: %s\n' "$UPLOAD_SCRIPT" >&2
+        return 1
+    }
+
+    local stage="${STAGING_DIR:-${XEN_TMP_DIR:-/mnt/xva-staging}}"
+    local -a args=(--dir "$stage")
+
+    if [ -n "$CONFIG_FILE" ]; then
+        args+=(--config "$CONFIG_FILE")
+    fi
+    if [ "$send_all" -eq 1 ]; then
+        args+=(--all)
+    fi
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        args+=(--yes)
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        args+=(--dry-run)
+    fi
+
+    bash "$UPLOAD_SCRIPT" "${args[@]}"
+}
+
 backup_pending() {
     local title=$1
     local total=${#PENDING_UUIDS[@]}
@@ -670,6 +722,10 @@ backup_pending() {
     printf '\nDestino: %s\n' "$(ftp_base_display)"
     if [ -n "${XEN_EXPORT_MODE:-}" ]; then
         printf 'Export:  %s\n' "$XEN_EXPORT_MODE"
+    fi
+    if [ "${XEN_UPLOAD_AFTER_EXPORT:-0}" = "0" ]; then
+        printf 'Staging: %s\n' "${STAGING_DIR:-${XEN_TMP_DIR:-/mnt/xva-staging}}"
+        printf 'Upload:  sob demanda (menu "u" ou --upload-staging)\n'
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf 'Modo: DRY-RUN (nada será enviado)\n'
@@ -779,6 +835,7 @@ interactive_menu() {
         printf '  +2       adiciona      -2  remove\n'
         printf '  a todas  n limpar      l  listar selecionadas\n'
         printf '  /texto   filtra        /  limpa o filtro\n'
+        printf '  u        enviar staging (upload pendente)\n'
         printf '  r        executar      q  sair\n'
         printf 'Escolha: '
 
@@ -809,6 +866,9 @@ interactive_menu() {
             r|R|run|executar)
                 build_pending_from_selection
                 backup_pending "Resumo do backup" || true
+                ;;
+            u|U|upload|enviar)
+                run_staging_upload 0 || true
                 ;;
             /)
                 filter=""
@@ -970,7 +1030,7 @@ disk_report() {
     printf '\n'
 
     if [ "$BUDGET_GIB" -gt 0 ]; then
-        printf 'Obs.: o staging precisa caber o maior XVA, não a soma (backups são sequenciais).\n'
+        printf 'Obs.: cada export cabe no maior XVA; no fluxo novo os XVA ficam no staging até o envio.\n'
     fi
 }
 
@@ -994,6 +1054,10 @@ main() {
             ;;
         cleanup-snapshots)
             cleanup_snapshots
+            ;;
+        upload-staging)
+            prepare_env
+            run_staging_upload 1
             ;;
         menu)
             ensure_config 1

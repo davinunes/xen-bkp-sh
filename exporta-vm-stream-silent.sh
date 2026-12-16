@@ -19,6 +19,9 @@
 #                                  xe      = xe vm-export (stdout) -> FTP
 #                                  xe-file = xe vm-export p/ arquivo local e depois FTP
 #   XEN_TMP_DIR=/var/tmp         pasta do arquivo local no modo xe-file
+#   XEN_UPLOAD_AFTER_EXPORT=0    exporta só p/ o staging e não envia ao FTP
+#                                (exige XEN_EXPORT_MODE=xe-file; envio depois
+#                                 com o envia-staging.sh)
 #   XEN_REPO_DIR=/mnt/xva-repo   se definido, move o .xva local p/ cá após upload OK
 #   KEEP_SNAPSHOT_ON_FAILURE=1   mantém o snapshot se a transferência falhar
 #   KEEP_LOCAL_ON_FAILURE=1      mantém o .xva local se o upload falhar (padrão: 1)
@@ -108,6 +111,21 @@ case "$XEN_EXPORT_MODE" in
 esac
 XEN_TMP_DIR="${XEN_TMP_DIR:-/var/tmp}"
 
+# 0 = só exporta o XVA para o staging; o upload é feito depois, sob demanda.
+XEN_UPLOAD_AFTER_EXPORT="${XEN_UPLOAD_AFTER_EXPORT:-1}"
+case "$XEN_UPLOAD_AFTER_EXPORT" in
+    0|1) ;;
+    *)
+        echo "ERRO: XEN_UPLOAD_AFTER_EXPORT deve ser 0 ou 1." >&2
+        exit 1
+        ;;
+esac
+
+if [ "$XEN_UPLOAD_AFTER_EXPORT" = "0" ] && [ "$XEN_EXPORT_MODE" != "xe-file" ]; then
+    echo "ERRO: XEN_UPLOAD_AFTER_EXPORT=0 exige XEN_EXPORT_MODE=xe-file." >&2
+    exit 1
+fi
+
 NOME_VM_SAFE=${NOME_VM//[^A-Za-z0-9._-]/_}
 [ -n "$NOME_VM_SAFE" ] || NOME_VM_SAFE="VM"
 
@@ -143,11 +161,30 @@ human_bytes() {
     }'
 }
 
+# Cria o .meta que marca o XVA como pronto para o envia-staging.sh.
+write_staging_meta() {
+    local file=$1 bytes=$2
+    local meta="${file}.meta"
+
+    {
+        printf 'VM_NAME=%s\n' "$VM_NAME"
+        printf 'VM_UUID=%s\n' "$VM_UUID"
+        printf 'BYTES=%s\n' "$bytes"
+        printf 'CREATED=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"
+        printf 'HOST=%s\n' "$(hostname 2>/dev/null || printf 'unknown')"
+    } > "$meta" || return 1
+
+    chmod 600 "$meta" 2>/dev/null || true
+    return 0
+}
+
 # --------------------------- estado e limpeza -------------------------
 SNAP_UUID=""
 SIZE_FILE=""
 LOCAL_TEMP=""
 LOCAL_READY=0
+STAGED=0
+EXPORT_ONLY_DONE=0
 UPLOAD_STARTED=0
 UPLOAD_FINALIZED=0
 TRANSFER_START=0
@@ -193,7 +230,9 @@ cleanup() {
     fi
 
     if [ -n "${LOCAL_TEMP:-}" ]; then
-        if [ "${LOCAL_READY:-0}" -ne 1 ]; then
+        if [ "${STAGED:-0}" -eq 1 ] && [ "$rc" -eq 0 ]; then
+            : # arquivo pronto no staging por opção (XEN_UPLOAD_AFTER_EXPORT=0)
+        elif [ "${LOCAL_READY:-0}" -ne 1 ]; then
             # Export incompleto/falho: não deixar arquivo parcial ocupando disco.
             rm -f "$LOCAL_TEMP" 2>/dev/null || true
         else
@@ -498,12 +537,16 @@ upload_file_with_retry() {
 }
 
 # --------------------- conectividade antes do snapshot ----------------
-log "Verificando conectividade com o FTP (${FTP_HOSTPORT})..."
-if ! ftp_wait_ready "$FTP_CONNECT_WAIT"; then
-    log "ERRO: FTP inacessível; backup não iniciado (nenhum snapshot criado)."
-    exit 1
+if [ "$XEN_UPLOAD_AFTER_EXPORT" = "1" ]; then
+    log "Verificando conectividade com o FTP (${FTP_HOSTPORT})..."
+    if ! ftp_wait_ready "$FTP_CONNECT_WAIT"; then
+        log "ERRO: FTP inacessível; backup não iniciado (nenhum snapshot criado)."
+        exit 1
+    fi
+    log "FTP acessível."
+else
+    log "Upload desativado (XEN_UPLOAD_AFTER_EXPORT=0): apenas export local."
 fi
-log "FTP acessível."
 
 # --------------------------- snapshot --------------------------------
 SNAP_NAME="SNAPSHOT_BKP_${NOME_VM_SAFE}_${RUN_ID}"
@@ -541,7 +584,11 @@ if [ "$XEN_EXPORT_MODE" = "curl" ]; then
     log "      XAPI:    $XEN_EXPORT_SCHEME (${XEN_EXPORT_URL%%/export*})"
     log "      Origem:  $XEN_EXPORT_URL"
 fi
-log "      Destino: $FTP_URL_TEMP"
+if [ "$XEN_UPLOAD_AFTER_EXPORT" = "1" ]; then
+    log "      Destino: $FTP_URL_TEMP"
+else
+    log "      Upload:  desativado (envio posterior com envia-staging.sh)"
+fi
 
 RC_XEN=0
 RC_FTP=1
@@ -600,12 +647,23 @@ case "$XEN_EXPORT_MODE" in
             # Export já está em disco; o snapshot não é mais necessário.
             remove_snapshot || true
 
-            UPLOAD_STARTED=1
-            if upload_file_with_retry "$LOCAL_TEMP"; then
-                RC_FTP=0
-                printf '%s\n' "$LOCAL_SIZE" > "$SIZE_FILE"
+            if [ "$XEN_UPLOAD_AFTER_EXPORT" = "0" ]; then
+                if write_staging_meta "$LOCAL_TEMP" "$LOCAL_SIZE"; then
+                    STAGED=1
+                    EXPORT_ONLY_DONE=1
+                    RC_FTP=0
+                else
+                    log "ERRO: falha ao gravar metadados do staging: ${LOCAL_TEMP}.meta"
+                    RC_FTP=1
+                fi
             else
-                RC_FTP=1
+                UPLOAD_STARTED=1
+                if upload_file_with_retry "$LOCAL_TEMP"; then
+                    RC_FTP=0
+                    printf '%s\n' "$LOCAL_SIZE" > "$SIZE_FILE"
+                else
+                    RC_FTP=1
+                fi
             fi
         fi
         ;;
@@ -620,6 +678,28 @@ SIZE_SENT=${SIZE_SENT:-0}
 if [ "$RC_XEN" -ne 0 ]; then
     log "ERRO: export falhou (modo=$XEN_EXPORT_MODE, rc=$RC_XEN, bytes=$SIZE_SENT)."
     exit 1
+fi
+
+if [ "$EXPORT_ONLY_DONE" -eq 1 ]; then
+    END_EPOCH=$(date +%s)
+    ELAPSED=$((END_EPOCH - START_EPOCH))
+    [ "$ELAPSED" -gt 0 ] || ELAPSED=1
+    TRANSFER_ELAPSED=$((TRANSFER_END - TRANSFER_START))
+    [ "$TRANSFER_ELAPSED" -gt 0 ] || TRANSFER_ELAPSED=1
+    EXPORT_SPEED=$(awk -v b="$LOCAL_SIZE" -v s="$TRANSFER_ELAPSED" 'BEGIN {
+        printf "%.2f MB/s (%.1f Mbps)", b / s / 1000000, (b * 8) / s / 1000000
+    }')
+
+    log "========================================================"
+    log "EXPORT CONCLUÍDO: XVA pronto no staging."
+    log "Arquivo: $LOCAL_TEMP"
+    log "Bytes:   $LOCAL_SIZE ($(human_bytes "$LOCAL_SIZE"))"
+    log "Tempo:   $(format_duration "$ELAPSED") total, $(format_duration "$TRANSFER_ELAPSED") de export"
+    log "Média:   $EXPORT_SPEED"
+    log "Enviar:  bash envia-staging.sh --file $(basename "$LOCAL_TEMP")"
+    log "Log:     $LOG_FILE"
+    log "========================================================"
+    exit 0
 fi
 
 if [ "$RC_FTP" -ne 0 ]; then

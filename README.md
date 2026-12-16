@@ -34,8 +34,17 @@ log.sh: é utilizado pelo mnt.sh para escrever log
 
 Roda no dom0 do XCP-ng como root. Lê as VMs via `xe vm-list`, filtra
 templates, dom0 e snapshots, e chama o `exporta-vm-stream-silent.sh` para cada
-VM escolhida. O backup usa snapshot, envia para `<arquivo>.part`, confere o
-tamanho no FTP e só então renomeia para `.xva`.
+VM escolhida.
+
+O fluxo padrão é em **duas fases**:
+
+1. o backup só exporta o XVA para o staging (`XEN_TMP_DIR`, ex.:
+   `/mnt/xva-staging`) e grava um `.xva.meta` marcando o arquivo como pronto;
+2. o `envia-staging.sh` (ou a opção `u` do menu / `--upload-staging`) envia
+   sob demanda ao FTP, com retry, retomada e conferência de tamanho.
+
+Isso evita misturar a escrita do export com o upload e permite revisar/escolher
+o que enviar. Para voltar ao envio imediato, use `XEN_UPLOAD_AFTER_EXPORT=1`.
 
 ## Configuração
 
@@ -63,19 +72,57 @@ custo de TLS nos curls do dom0. Para voltar ao TLS: `XEN_EXPORT_SCHEME='https'`.
 
 `XEN_EXPORT_MODE` escolhe como a VM é exportada:
 
-- `curl` (padrão): `curl` fala com o XAPI e o stream vai direto ao FTP.
+- `curl`: `curl` fala com o XAPI e o stream vai direto ao FTP.
 - `xe`: usa `xe vm-export ... filename=` (stdout) no lugar do `curl` do export.
-- `xe-file`: `xe vm-export` grava um `.xva` local em `XEN_TMP_DIR` (padrão
-  `/var/tmp`) e depois o arquivo é enviado ao FTP. Precisa de espaço livre
-  local suficiente e não serve para VMs grandes no dom0. Se `XEN_REPO_DIR`
-  estiver definido (ex.: `/mnt/xva-repo`), o `.xva` é movido para lá depois do
-  upload confirmado em vez de ser apagado.
+- `xe-file`: `xe vm-export` grava um `.xva` local em `XEN_TMP_DIR`. É o modo
+  usado pelo fluxo de staging (`XEN_UPLOAD_AFTER_EXPORT=0`).
 
-Confiabilidade de rede no `exporta-vm-stream-silent.sh`:
+`XEN_UPLOAD_AFTER_EXPORT`:
 
-- Antes de criar o snapshot, faz um teste real de FTP (login + listagem, não
-  só ping) e espera o FTP voltar por até `FTP_CONNECT_WAIT` segundos
-  (padrão 600; `0` = infinito). Se falhar, sai sem criar snapshot.
+- `0` (padrão no menu e no conf de exemplo): exporta só para o staging e grava
+  `<arquivo>.xva.meta`. O upload fica para o `envia-staging.sh`.
+- `1`: exporta e envia no mesmo processo (fluxo antigo, com retry).
+- Chamando o script direto sem a variável, o padrão é `1` (compatibilidade);
+  para exportar só para o staging use `XEN_UPLOAD_AFTER_EXPORT=0`.
+
+No `envia-staging.sh`, se `XEN_REPO_DIR` estiver definido (ex.:
+`/mnt/xva-repo`), o `.xva` é movido para lá depois do upload confirmado; senão
+é apagado do staging.
+
+## Envio sob demanda (envia-staging.sh)
+
+```bash
+bash envia-staging.sh --list                 # o que está pronto no staging
+bash envia-staging.sh --all --yes            # envia todos
+bash envia-staging.sh --file NOME.xva --yes  # envia um arquivo
+bash envia-staging.sh --config /root/xen-bkp.conf --all --yes
+bash envia-staging.sh --dir /mnt/xva-staging --all
+bash envia-staging.sh --file XVA_antigo.xva --allow-unmarked --yes
+```
+
+- `--dir`/`STAGING_DIR`/`XEN_TMP_DIR` escolhem a pasta (padrão
+  `/mnt/xva-staging`).
+- Um XVA só é enviado se tiver o `.meta` correspondente (é o que marca o
+  arquivo como pronto). XVA sem `.meta` é ignorado; para enviar um arquivo
+  legado use `--allow-unmarked`, que só aceita arquivos mais antigos que
+  `STAGING_MIN_AGE` (padrão 300 s) para não pegar export em andamento.
+- O envio usa `<arquivo>.part`, retoma com `curl -C -` quando possível e só
+  renomeia para `.xva` depois de conferir o tamanho.
+- Antes de ler o XVA, faz `sync` do arquivo (`STAGING_SYNC=1`, padrão; desligue
+  com `--no-sync`). Isso evita que a leitura dispute com o writeback do disco.
+- Se o arquivo final já existir no destino com o tamanho correto, nada é
+  reenviado; o arquivo local é apenas movido/apagado.
+- `XEN_REPO_DIR` move o arquivo após o envio; caso contrário ele é removido do
+  staging.
+- Há lock em `.envia-staging.lock` para evitar dois envios simultâneos.
+
+Confiabilidade de rede no `exporta-vm-stream-silent.sh` e no `envia-staging.sh`:
+
+- Antes de criar o snapshot (quando `XEN_UPLOAD_AFTER_EXPORT=1`) e antes de
+  cada upload do `envia-staging.sh`, faz um teste real de FTP (login +
+  listagem, não só ping). No export com upload imediato espera o FTP voltar por
+  até `FTP_CONNECT_WAIT` (padrão 600; `0` = infinito). Se falhar, sai sem
+  criar snapshot.
 - No modo `xe-file`, o snapshot é removido logo após o export local, e o
   upload é repetido com backoff (`FTP_RETRY_DELAY`/`FTP_RETRY_MAX_DELAY`)
   até `UPLOAD_RETRY_WAIT` segundos (padrão `0` = infinito), retomando o
@@ -109,6 +156,7 @@ bash xen-bkp-menu.sh --cleanup-snapshots
 # Batch (cron)
 bash xen-bkp-menu.sh --config /root/xen-bkp.conf --backup-all --yes
 bash xen-bkp-menu.sh --config /root/xen-bkp.conf --plan /root/plano.txt --yes
+bash xen-bkp-menu.sh --config /root/xen-bkp.conf --upload-staging --yes
 
 # Simulação sem enviar nada
 bash xen-bkp-menu.sh --config /root/xen-bkp.conf --backup-all --yes --dry-run
@@ -119,7 +167,8 @@ No menu, os comandos são:
 - `1 3-5` seleciona (substitui a seleção), `+2` adiciona, `-2` remove
 - `a` todas as visíveis, `n` limpa, `l` lista as selecionadas
 - `/texto` filtra por nome, `/` limpa o filtro
-- `r` executa, `q` sai
+- `u` lista e envia os XVA pendentes do staging
+- `r` executa o backup (só exporta para o staging), `q` sai
 
 ## Plano de backup
 
@@ -142,14 +191,16 @@ bbbbbbbb-1111-2222-3333-444444444444
   discos de cada VM e o total; o "XVA previsto" usa a soma dos blocos alocados
   (pode variar conforme snapshots e overhead do formato).
 - `--disk-report --budget GIB` lista todas as VMs com `sim`/`NAO` para o
-  espaço de staging. O que importa é o maior XVA, não a soma: os backups são
-  sequenciais e o arquivo local é apagado após cada upload.
+  espaço de staging. Cada export precisa caber (o maior XVA), mas no fluxo novo
+  os XVA ficam no staging até o envio, então acompanhe o espaço livre com
+  `df -h` e envie/apague os pendentes.
 - `FTP_DIR` também funciona ao chamar o `exporta-vm-stream-silent.sh` direto:
   `FTP_DIR='XCP-NG' bash exporta-vm-stream-silent.sh ...`
 - `--stop-on-error` para no primeiro erro; sem ele, o batch continua e retorna
   código diferente de zero se alguma VM falhar.
 - Sem `--yes`, o modo batch pede confirmação; em cron use `--yes` (sem stdin,
   a confirmação é negada).
-- Os logs ficam em `LOG_DIR` (padrão `/var/log/xen-backup`), um por VM.
+- Os logs ficam em `LOG_DIR` (padrão `/var/log/xen-backup`), um por VM e um
+  por execução do `envia-staging.sh`.
 - `--cleanup-snapshots` remove snapshots com prefixo `SNAPSHOT_BKP_`, útil
   quando `KEEP_SNAPSHOT_ON_FAILURE=1` deixou snapshots para retry.

@@ -21,15 +21,22 @@ XEN_PASS='senha_root'
 # Transporte até o XAPI local: 'http' (padrão, sem TLS) ou 'https'.
 XEN_EXPORT_SCHEME='http'
 
-# Como exportar: 'curl' (padrão), 'xe' (xe vm-export para stdout) ou
-# 'xe-file' (xe vm-export para arquivo local e depois upload).
-XEN_EXPORT_MODE='curl'
+# Como exportar: 'curl' (stream direto), 'xe' (xe vm-export para stdout) ou
+# 'xe-file' (xe vm-export para arquivo local).
+XEN_EXPORT_MODE='xe-file'
 
-# Pasta do arquivo temporário no modo 'xe-file' (precisa de espaço livre).
-# XEN_TMP_DIR='/var/tmp'
+# 0 = só exporta para o staging; o upload é feito depois, sob demanda, pelo
+# envia-staging.sh (menu: opção "u" ou --upload-staging). Exige xe-file.
+# 1 = exporta e já envia ao FTP no mesmo processo (comportamento antigo).
+XEN_UPLOAD_AFTER_EXPORT='0'
 
-# Opcional: repositório local. Se definido, após o upload OK o .xva é movido
-# para cá em vez de ser apagado (funciona no modo xe-file).
+# Pasta do arquivo local / staging (precisa de espaço livre).
+XEN_TMP_DIR='/mnt/xva-staging'
+# Opcional: mesma pasta do staging, se quiser um nome separado.
+# STAGING_DIR='/mnt/xva-staging'
+
+# Opcional: repositório local. No envia-staging.sh, após o upload OK o .xva é
+# movido para cá em vez de ser apagado do staging.
 # XEN_REPO_DIR='/mnt/xva-repo'
 
 # Opcional: força IPv4 (4) ou IPv6 (6) no curl do FTP. Vazio = automático.
@@ -54,6 +61,14 @@ FTP_RETRY_MAX_DELAY='120'
 # remoto (0 = mantém o parcial para retomar; 1 = apaga do destino).
 KEEP_LOCAL_ON_FAILURE='1'
 CLEAN_REMOTE_PART_ON_FAILURE='0'
+
+# Opcional: no envia-staging.sh, XVA sem .meta só é aceito se for mais antigo
+# que isso (segundos) e com --allow-unmarked. Evita pegar export em andamento.
+STAGING_MIN_AGE='300'
+
+# Opcional: no envia-staging.sh, força o sync do XVA antes de ler para o envio
+# (1, padrão). Evita competir com o writeback do disco durante o upload.
+STAGING_SYNC='1'
 
 # Opcional: diretório dos logs.
 LOG_DIR='/var/log/xen-backup'
